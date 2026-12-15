@@ -12,6 +12,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.view.InputDevice
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,6 +26,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +41,7 @@ import com.example.ankiglasses.ui.theme.AnkiGlassesTheme
 import java.util.Locale
 
 private const val LAST_KEY = "last_key"
+private const val HARDWARE_TEST = "hardware_test"
 
 class MainActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -49,6 +52,7 @@ class MainActivity : ComponentActivity() {
     private var utteranceId = 0L
     private var glassesState by mutableStateOf(G2Connection.State())
     private lateinit var glasses: G2Connection
+    private var hardwareTest by mutableStateOf(false)
     private val requestBluetooth = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -72,6 +76,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        hardwareTest = savedInstanceState?.getBoolean(HARDWARE_TEST) ?: false
         lastKey = savedInstanceState?.getString(LAST_KEY)
         glasses = G2Connection(this) { glassesState = it }
         lastKey?.let(glasses::showKey)
@@ -85,15 +90,25 @@ class MainActivity : ComponentActivity() {
         setContent {
             AnkiGlassesTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    KeyboardScreen(
-                        lastKey = lastKey,
-                        speechStatus = speechStatus,
-                        glassesState = glassesState,
-                        onFindGlasses = ::findGlasses,
-                        onSelectGlasses = glasses::connect,
-                        onDisconnect = glasses::close,
-                        modifier = Modifier.padding(innerPadding)
-                    )
+                    val contentModifier = Modifier.padding(innerPadding)
+                    if (hardwareTest) {
+                        BackHandler(onBack = ::leaveHardwareTest)
+                        KeyboardScreen(
+                            lastKey = lastKey,
+                            speechStatus = speechStatus,
+                            glassesState = glassesState,
+                            onFindGlasses = ::findGlasses,
+                            onSelectGlasses = glasses::connect,
+                            onDisconnect = glasses::close,
+                            onBack = ::leaveHardwareTest,
+                            modifier = contentModifier
+                        )
+                    } else {
+                        ReviewPrototype(
+                            onHardwareTest = { hardwareTest = true },
+                            modifier = contentModifier
+                        )
+                    }
                 }
             }
         }
@@ -101,7 +116,7 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("RestrictedApi") // Keep ComponentActivity's normal dispatch for unhandled keys.
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN &&
+        if (hardwareTest && event.action == KeyEvent.ACTION_DOWN &&
             event.isFromSource(InputDevice.SOURCE_KEYBOARD) &&
             event.device?.isVirtual == false &&
             !event.isCtrlPressed && !event.isMetaPressed
@@ -156,12 +171,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(LAST_KEY, lastKey)
+        outState.putBoolean(HARDWARE_TEST, hardwareTest)
         super.onSaveInstanceState(outState)
     }
 
-    override fun onPause() {
+    private fun stopSpeech() {
         utteranceId++
         speech.stop()
+    }
+
+    private fun leaveHardwareTest() {
+        stopSpeech()
+        glasses.close()
+        hardwareTest = false
+    }
+
+    override fun onPause() {
+        stopSpeech()
         super.onPause()
     }
 
@@ -184,6 +210,7 @@ private fun KeyboardScreen(
     onFindGlasses: () -> Unit,
     onSelectGlasses: (G2Connection.Device) -> Unit,
     onDisconnect: () -> Unit,
+    onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -214,6 +241,9 @@ private fun KeyboardScreen(
         } else {
             Button(onClick = onFindGlasses) { Text(stringResource(R.string.g2_find)) }
         }
+        TextButton(onClick = onBack) {
+            Text(stringResource(R.string.review_back_to_setup))
+        }
     }
 }
 
@@ -221,6 +251,6 @@ private fun KeyboardScreen(
 @Composable
 private fun KeyboardScreenPreview() {
     AnkiGlassesTheme {
-        KeyboardScreen("A", null, G2Connection.State(), {}, {}, {})
+        KeyboardScreen("A", null, G2Connection.State(), {}, {}, {}, {})
     }
 }
