@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">AnkiGlasses</string>
+    <string name="last_key">Last key</string>
+    <string name="no_key_yet">-</string>
+    <string name="keyboard_hint">Connect a wired or Bluetooth keyboard, then press a letter or digit.</string>
+    <string name="speech_starting">Starting voice\u2026</string>
+    <string name="speech_unavailable">Voice unavailable. Check that English text-to-speech is installed on your phone.</string>
+    <string name="speech_failed">Could not speak that key. Try another key.</string>
+    <string name="g2_idle">Even G2 not connected</string>
+    <string name="g2_find">Find Even G2</string>
+    <string name="g2_scanning">Looking for the right temple\u2026</string>
+    <string name="g2_select">Select your Even G2 right temple.</string>
+    <string name="g2_cancel">Cancel scan</string>
+    <string name="g2_disconnect">Disconnect</string>
+    <string name="g2_connecting">Opening the glasses display\u2026</string>
+    <string name="g2_connected">Even G2 display connected</string>
+    <string name="g2_enable_bluetooth">Turn on Bluetooth in Settings and try again.</string>
+    <string name="g2_permission">Allow Bluetooth access (Location on Android 10 and 11) to find your glasses.</string>
+    <string name="g2_not_found">No Even G2 found. Wake the glasses, disconnect the Even Realities app, and try again. On Android 10 and 11, turn on Location.</string>
+    <string name="g2_scan_failed">Bluetooth scan failed. Wait a moment and try again.</string>
+    <string name="g2_connection_failed">Glasses connection failed or was lost. Disconnect the Even Realities app and try again.</string>
+    <string name="g2_incompatible">The required Even G2 Bluetooth services were not found.</string>
+</resources>
