@@ -1,11 +1,12 @@
 package com.example.ankiglasses
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
@@ -19,37 +20,44 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -61,74 +69,82 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.text.HtmlCompat
 import com.example.ankiglasses.ui.theme.AnkiGlassesTheme
+import kotlinx.coroutines.launch
 
-private data class SampleCard(val front: String, val answer: String)
-private data class SampleDeck(@param:StringRes val title: Int, val cards: List<SampleCard>)
 private enum class DimScreen { OFF, CONFIRM, DARK, EXIT }
-
-private val sampleDecks = listOf(
-    SampleDeck(R.string.sample_spanish, listOf(
-        SampleCard("la ventana", "the window"),
-        SampleCard("el cuaderno", "the notebook"),
-        SampleCard("la llave", "the key")
-    )),
-    SampleDeck(R.string.sample_geography, listOf(
-        SampleCard("Capital of Japan?", "Tokyo"),
-        SampleCard("Largest ocean?", "Pacific Ocean")
-    )),
-    SampleDeck(R.string.sample_medical, listOf(
-        SampleCard("What does bradycardia mean?", "An unusually slow heart rate."),
-        SampleCard("What does bilateral mean?", "Affecting both sides.")
-    )),
-    SampleDeck(R.string.sample_empty, emptyList())
-)
 
 private val ratingLabels = listOf(
     R.string.review_again, R.string.review_hard, R.string.review_good, R.string.review_easy
 )
 
 @Composable
-internal fun ReviewPrototype(onHardwareTest: () -> Unit, modifier: Modifier = Modifier) {
+internal fun ReviewPrototype(
+    onHardwareTest: () -> Unit,
+    modifier: Modifier = Modifier,
+    ankiDecks: AnkiDroidAccess.DeckList = AnkiDroidAccess.DeckList(AnkiDroidAccess.Status.CHECKING),
+    reviewSource: ReviewSource? = null,
+    reviewMedia: ReviewMedia? = null,
+    ankiSettingsNeeded: Boolean = false,
+    onAnkiAction: () -> Unit = {}
+) {
     var started by rememberSaveable { mutableStateOf(false) }
-    var selectedDeck by rememberSaveable { mutableIntStateOf(-1) }
-    var cardIndex by rememberSaveable { mutableIntStateOf(0) }
-    var flipped by rememberSaveable { mutableStateOf(false) }
-    var previousIndex by rememberSaveable { mutableIntStateOf(-1) }
-    var previousFlipped by rememberSaveable { mutableStateOf(false) }
+    var selectedDeckId by rememberSaveable { mutableLongStateOf(-1L) }
     var dim by rememberSaveable { mutableStateOf(DimScreen.OFF) }
-    var audioNotice by rememberSaveable { mutableStateOf(false) }
-    val deck = sampleDecks.getOrNull(selectedDeck)
-    val card = deck?.cards?.getOrNull(cardIndex)
-
-    fun selectDeck(index: Int) {
-        selectedDeck = index
-        cardIndex = 0
-        flipped = false
-        previousIndex = -1
-        audioNotice = false
+    val deck = ankiDecks.decks.firstOrNull { it.id == selectedDeckId }
+    val session = remember(deck?.id, reviewSource) {
+        if (deck != null && reviewSource != null) ReviewSession(reviewSource, deck.id) else null
+    }
+    val scope = rememberCoroutineScope()
+    var audioError by remember(session) { mutableStateOf(false) }
+    val side = session?.side
+    val clips = side?.audio.orEmpty()
+    fun playAudio() {
+        if (reviewMedia != null && clips.isNotEmpty()) {
+            audioError = false
+            scope.launch { reviewMedia.play(clips) { audioError = true } }
+        }
+    }
+    val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null && reviewMedia != null) {
+            try {
+                reviewMedia.rememberFolder(uri)
+                playAudio()
+            } catch (error: SecurityException) {
+                android.util.Log.w("ReviewMedia", "Could not keep access to the selected folder", error)
+                audioError = true
+            }
+        }
+    }
+    LaunchedEffect(session) { session?.load() }
+    DisposableEffect(session, side, reviewMedia) {
+        audioError = false
+        onDispose { reviewMedia?.stop() }
     }
 
-    fun advance() {
-        previousIndex = cardIndex
-        previousFlipped = flipped
-        cardIndex++
-        flipped = false
-        audioNotice = false
-    }
-
-    BackHandler(enabled = started) {
+    BackHandler(enabled = started && ankiDecks.status == AnkiDroidAccess.Status.READY) {
+        if (session?.busy == true) return@BackHandler
         when (dim) {
             DimScreen.CONFIRM -> dim = DimScreen.OFF
             DimScreen.DARK -> dim = DimScreen.EXIT
             DimScreen.EXIT -> dim = DimScreen.DARK
-            DimScreen.OFF -> if (deck != null) selectDeck(-1) else started = false
+            DimScreen.OFF -> if (deck != null) selectedDeckId = -1L else started = false
         }
     }
 
-    if (!started) {
-        SetupScreen(onContinue = { started = true }, onHardwareTest = onHardwareTest, modifier = modifier)
+    if (!started || ankiDecks.status != AnkiDroidAccess.Status.READY) {
+        SetupScreen(
+            onContinue = { started = true },
+            onHardwareTest = onHardwareTest,
+            ankiStatus = ankiDecks.status,
+            ankiSettingsNeeded = ankiSettingsNeeded,
+            onAnkiAction = onAnkiAction,
+            modifier = modifier
+        )
         return
     }
 
@@ -158,38 +174,29 @@ internal fun ReviewPrototype(onHardwareTest: () -> Unit, modifier: Modifier = Mo
             }
         }
         Text(stringResource(R.string.review_lens_preview), style = MaterialTheme.typography.labelLarge)
-        val noCards = when {
-            deck == null -> null
-            deck.cards.isEmpty() -> R.string.review_empty
-            card == null -> R.string.review_complete
-            else -> null
+        val lensLines = when {
+            side != null -> listOf(side.preview.ifBlank { stringResource(R.string.review_no_text_preview) })
+            deck != null -> listOf(deck.name)
+            ankiDecks.decks.isEmpty() -> listOf(stringResource(R.string.review_no_decks))
+            else -> ankiDecks.decks.take(4).map { it.name }
         }
-        LensPreview(card, flipped, noCards)
+        LensPreview(lensLines, session?.flipped == true && !session.needsReload)
 
         if (deck == null) {
             Text(stringResource(R.string.review_choose_deck), style = MaterialTheme.typography.headlineSmall)
-            sampleDecks.forEachIndexed { index, sample ->
+            if (ankiDecks.decks.isEmpty()) Text(stringResource(R.string.review_no_decks))
+            ankiDecks.decks.forEach { item ->
                 Surface(
-                    modifier = Modifier.fillMaxWidth().clickable { selectDeck(index) },
+                    onClick = { selectedDeckId = item.id },
+                    modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer
                 ) {
-                    Row(
-                        Modifier.padding(16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(stringResource(sample.title), Modifier.weight(1f))
-                        Text(
-                            stringResource(R.string.review_card_count, sample.cards.size),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                    }
+                    Text(item.name, Modifier.padding(16.dp))
                 }
             }
         } else {
-            Text(stringResource(deck.title), style = MaterialTheme.typography.titleMedium)
+            Text(deck.name, style = MaterialTheme.typography.titleMedium)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -200,79 +207,79 @@ internal fun ReviewPrototype(onHardwareTest: () -> Unit, modifier: Modifier = Mo
                     verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    if (noCards != null) {
-                        Text(stringResource(noCards), textAlign = TextAlign.Center)
-                    } else if (card != null) {
-                        Text(
-                            stringResource(R.string.review_card_progress, cardIndex + 1, deck.cards.size),
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                        Text(card.front, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
-                        if (flipped) {
-                            HorizontalDivider()
-                            Text(
-                                card.answer,
-                                modifier = Modifier.testTag("reviewAnswer"),
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                textAlign = TextAlign.Center
-                            )
+                    if (side != null) {
+                        Text(stringResource(if (session.flipped) R.string.review_answer_side else R.string.review_question_side),
+                            style = MaterialTheme.typography.labelLarge)
+                        CardMarkup(side, Modifier.fillMaxWidth())
+                    } else if (session?.message == null) {
+                        Text(stringResource(if (session?.busy == true) R.string.review_loading_cards else R.string.review_no_due_cards))
+                    }
+                }
+            }
+            session?.message?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+            if (session != null) {
+                if (session.needsReload || (session.card == null && session.message != null)) {
+                    Button(onClick = { scope.launch { session.load() } }, enabled = !session.busy) {
+                        Text(stringResource(R.string.review_retry_cards))
+                    }
+                } else if (side != null) {
+                    if (!session.flipped) {
+                        Button(onClick = session::flip, enabled = !session.busy, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.review_flip))
                         }
+                    } else {
+                        ReviewRating.entries.chunked(2).forEach { ratings ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ratings.forEach { rating ->
+                                    Button(
+                                        onClick = {
+                                            reviewMedia?.stop()
+                                            scope.launch { session.rate(rating) }
+                                        },
+                                        enabled = !session.busy,
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text(stringResource(rating.label)) }
+                                }
+                            }
+                        }
+                    }
+                    if (clips.isNotEmpty() && reviewMedia != null) {
+                        if (!reviewMedia.hasFolder()) {
+                            Text(stringResource(R.string.review_audio_folder_hint), style = MaterialTheme.typography.bodySmall)
+                        }
+                        OutlinedButton(
+                            onClick = { if (reviewMedia.hasFolder()) playAudio() else pickFolder.launch(null) },
+                            enabled = !session.busy,
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text(stringResource(R.string.review_audio)) }
+                        if (reviewMedia.hasFolder()) {
+                            TextButton(onClick = { pickFolder.launch(null) }, enabled = !session.busy) {
+                                Text(stringResource(R.string.review_media_folder))
+                            }
+                        }
+                        if (audioError) Text(stringResource(R.string.review_audio_failed), color = MaterialTheme.colorScheme.error)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            reviewMedia?.stop()
+                            scope.launch { session.skip() }
+                        },
+                        enabled = !session.busy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(stringResource(R.string.review_skip)) }
+                }
+                if (session.canUndo && !session.needsReload) {
+                    TextButton(onClick = session::undoSkip, enabled = !session.busy) {
+                        Text(stringResource(R.string.review_undo_skip))
                     }
                 }
             }
             Spacer(Modifier.weight(1f))
-            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stringResource(R.string.review_touch_controls), style = MaterialTheme.typography.titleSmall)
-                    if (card != null) {
-                        if (flipped) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                ratingLabels.forEach { label ->
-                                    Button(
-                                        onClick = ::advance,
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = ButtonDefaults.TextButtonContentPadding
-                                    ) {
-                                        Text(stringResource(label), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                            }
-                        } else {
-                            Button(onClick = { flipped = true }, modifier = Modifier.fillMaxWidth()) {
-                                Text(stringResource(R.string.review_flip))
-                            }
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { audioNotice = true }, Modifier.weight(1f)) {
-                                Text(stringResource(R.string.review_audio))
-                            }
-                            OutlinedButton(onClick = ::advance, Modifier.weight(1f)) {
-                                Text(stringResource(R.string.review_next))
-                            }
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                cardIndex = previousIndex
-                                flipped = previousFlipped
-                                previousIndex = -1
-                                audioNotice = false
-                            },
-                            modifier = Modifier.weight(1f),
-                            enabled = previousIndex >= 0
-                        ) {
-                            Text(stringResource(R.string.review_undo))
-                        }
-                        OutlinedButton(onClick = { selectDeck(-1) }, Modifier.weight(1f)) {
-                            Text(stringResource(R.string.review_decks))
-                        }
-                    }
-                    if (audioNotice) {
-                        Text(stringResource(R.string.review_audio_mock), style = MaterialTheme.typography.bodySmall)
-                    }
-                }
+            OutlinedButton(
+                onClick = { selectedDeckId = -1L }, enabled = session?.busy != true,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(stringResource(R.string.review_decks))
             }
         }
     }
@@ -306,18 +313,39 @@ private fun ReviewPage(modifier: Modifier, content: @Composable ColumnScope.() -
 }
 
 @Composable
-private fun SetupScreen(onContinue: () -> Unit, onHardwareTest: () -> Unit, modifier: Modifier) {
+private fun SetupScreen(
+    onContinue: () -> Unit,
+    onHardwareTest: () -> Unit,
+    ankiStatus: AnkiDroidAccess.Status,
+    ankiSettingsNeeded: Boolean,
+    onAnkiAction: () -> Unit,
+    modifier: Modifier
+) {
     ReviewPage(modifier) {
         Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleMedium)
         Text(stringResource(R.string.review_setup_title), style = MaterialTheme.typography.headlineLarge)
         Text(
-            stringResource(R.string.review_demo_notice),
+            stringResource(R.string.review_setup_notice),
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SetupItem(R.string.review_setup_anki, R.string.review_demo_status)
+                val (status, action) = when (ankiStatus) {
+                    AnkiDroidAccess.Status.CHECKING -> R.string.review_anki_checking to null
+                    AnkiDroidAccess.Status.NOT_INSTALLED -> R.string.review_anki_missing to R.string.review_anki_install
+                    AnkiDroidAccess.Status.NEEDS_PERMISSION -> R.string.review_anki_permission to
+                        if (ankiSettingsNeeded) R.string.review_anki_settings else R.string.review_anki_grant
+                    AnkiDroidAccess.Status.UNAVAILABLE -> R.string.review_anki_unavailable to R.string.review_anki_retry
+                    AnkiDroidAccess.Status.READY -> R.string.review_anki_ready to null
+                }
+                SetupItem(R.string.review_setup_anki, status)
+                if (action != null) {
+                    if (ankiStatus == AnkiDroidAccess.Status.UNAVAILABLE) {
+                        Text(stringResource(R.string.review_anki_retry_hint), style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedButton(onClick = onAnkiAction) { Text(stringResource(action)) }
+                }
                 HorizontalDivider()
                 SetupItem(R.string.review_setup_glasses, R.string.review_demo_status)
                 HorizontalDivider()
@@ -328,7 +356,8 @@ private fun SetupScreen(onContinue: () -> Unit, onHardwareTest: () -> Unit, modi
             Text(stringResource(R.string.review_only_notice), Modifier.fillMaxWidth().padding(16.dp))
         }
         Spacer(Modifier.weight(1f))
-        Button(onClick = onContinue, modifier = Modifier.fillMaxWidth()) {
+        Button(onClick = onContinue, modifier = Modifier.fillMaxWidth(),
+            enabled = ankiStatus == AnkiDroidAccess.Status.READY) {
             Text(stringResource(R.string.review_continue))
         }
         TextButton(onClick = onHardwareTest, modifier = Modifier.fillMaxWidth()) {
@@ -350,48 +379,53 @@ private fun SetupItem(@StringRes label: Int, @StringRes status: Int) {
 }
 
 @Composable
-private fun LensPreview(card: SampleCard?, flipped: Boolean, @StringRes message: Int?) {
+private fun CardMarkup(side: ReviewSide, modifier: Modifier) {
+    val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
+    val markup = remember(side) { HtmlCompat.fromHtml(side.html, HtmlCompat.FROM_HTML_MODE_COMPACT).trim() }
+    if (markup.isNotEmpty()) {
+        AndroidView(
+            factory = { android.widget.TextView(it).apply { textSize = 22f; gravity = android.view.Gravity.CENTER } },
+            modifier = modifier,
+            update = { it.text = markup; it.setTextColor(textColor) }
+        )
+    }
+}
+
+@Composable
+private fun LensPreview(lines: List<String>, ratingsAvailable: Boolean) {
     val ink = Color(0xFF81F6A2)
     val outline = Color(0xFF2D7E49)
     Surface(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 152.dp).aspectRatio(2f),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 200.dp).aspectRatio(2f).testTag("lensGrid"),
         color = Color(0xFF061B10),
         contentColor = ink,
-        shape = RoundedCornerShape(18.dp),
         border = BorderStroke(1.dp, outline)
     ) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(stringResource(R.string.review_decks), style = MaterialTheme.typography.labelSmall)
-                Text(stringResource(R.string.review_sync), color = ink.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall)
+        Column(Modifier.fillMaxSize().padding(1.dp)) {
+            Row(Modifier.fillMaxWidth().height(28.dp)) {
+                LensCell(R.string.review_decks, Modifier.weight(1f).fillMaxHeight(), ink)
+                VerticalDivider(color = outline)
+                LensCell(R.string.review_sync, Modifier.weight(1f).fillMaxHeight(), ink.copy(alpha = 0.6f))
             }
             HorizontalDivider(color = outline)
-            Row(Modifier.fillMaxWidth().weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                LensHints(R.string.review_undo, R.string.review_audio, ink)
+            Row(Modifier.fillMaxWidth().weight(1f)) {
+                LensRail(R.string.review_audio, R.string.review_undo, ink, outline, -90f)
+                VerticalDivider(color = outline)
                 Column(
-                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                    modifier = Modifier.weight(1f).fillMaxHeight().padding(horizontal = 8.dp),
+                    verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    when {
-                        card != null -> {
-                            LensText(card.front)
-                            if (flipped) LensText(card.answer)
-                        }
-                        message != null -> LensText(stringResource(message))
-                        else -> sampleDecks.take(3).forEach { LensText(stringResource(it.title), maxLines = 1) }
-                    }
+                    lines.forEach { LensText(it) }
                 }
-                LensHints(R.string.review_scroll_up, R.string.review_scroll_down, ink)
+                VerticalDivider(color = outline)
+                LensRail(R.string.review_scroll_up, R.string.review_scroll_down, ink, outline, -90f)
             }
             HorizontalDivider(color = outline)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                ratingLabels.forEach { label ->
-                    Text(
-                        stringResource(label),
-                        color = if (card != null && flipped) ink else ink.copy(alpha = 0.6f),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1
-                    )
+            Row(Modifier.fillMaxWidth().height(28.dp)) {
+                ratingLabels.forEachIndexed { index, label ->
+                    if (index > 0) VerticalDivider(color = outline)
+                    LensCell(label, Modifier.weight(1f).fillMaxHeight(), if (ratingsAvailable) ink else ink.copy(alpha = 0.6f))
                 }
             }
         }
@@ -399,17 +433,34 @@ private fun LensPreview(card: SampleCard?, flipped: Boolean, @StringRes message:
 }
 
 @Composable
-private fun LensText(text: String, maxLines: Int = 2) {
+private fun LensText(text: String) {
     Text(text, style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center,
-        maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
-private fun LensHints(@StringRes first: Int, @StringRes second: Int, ink: Color) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf(first, second).forEach {
-            Text(stringResource(it), color = ink.copy(alpha = 0.7f), style = MaterialTheme.typography.labelSmall)
+private fun LensRail(@StringRes first: Int, @StringRes second: Int, ink: Color, outline: Color, rotation: Float) {
+    Column(Modifier.width(26.dp).fillMaxHeight()) {
+        LensCell(first, Modifier.weight(1f).fillMaxWidth(), ink, rotation)
+        HorizontalDivider(color = outline)
+        LensCell(second, Modifier.weight(1f).fillMaxWidth(), ink, rotation)
+    }
+}
+
+@Composable
+private fun LensCell(@StringRes label: Int, modifier: Modifier, color: Color, rotation: Float = 0f) {
+    Box(modifier, contentAlignment = Alignment.Center) {
+        val textModifier = if (rotation == 0f) Modifier else Modifier.layout { measurable, constraints ->
+            // Measure against the rail's height before rotating into its narrow width.
+            val text = measurable.measure(Constraints(maxWidth = constraints.maxHeight, maxHeight = constraints.maxWidth))
+            layout(text.height, text.width) {
+                text.placeWithLayer((text.height - text.width) / 2, (text.width - text.height) / 2) {
+                    rotationZ = rotation
+                }
+            }
         }
+        Text(stringResource(label), textModifier, color = color, style = MaterialTheme.typography.labelSmall,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

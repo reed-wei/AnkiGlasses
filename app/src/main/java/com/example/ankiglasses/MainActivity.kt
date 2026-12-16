@@ -2,15 +2,20 @@ package com.example.ankiglasses
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.InputDevice
 import android.view.KeyEvent
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -37,11 +42,17 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
 import com.example.ankiglasses.ui.theme.AnkiGlassesTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 private const val LAST_KEY = "last_key"
 private const val HARDWARE_TEST = "hardware_test"
+private const val ANKI_SETTINGS_NEEDED = "anki_settings_needed"
 
 class MainActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -52,7 +63,16 @@ class MainActivity : ComponentActivity() {
     private var utteranceId = 0L
     private var glassesState by mutableStateOf(G2Connection.State())
     private lateinit var glasses: G2Connection
+    private lateinit var reviewSource: AnkiReview
+    private lateinit var reviewMedia: ReviewMedia
     private var hardwareTest by mutableStateOf(false)
+    private var ankiDecks by mutableStateOf(AnkiDroidAccess.DeckList(AnkiDroidAccess.Status.CHECKING))
+    private var ankiSettingsNeeded by mutableStateOf(false)
+    private var ankiCheck: Job? = null
+    private val requestAnkiAccess = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        ankiSettingsNeeded = !granted && !shouldShowRequestPermissionRationale(AnkiDroidAccess.PERMISSION)
+        refreshAnkiStatus()
+    }
     private val requestBluetooth = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -77,8 +97,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         hardwareTest = savedInstanceState?.getBoolean(HARDWARE_TEST) ?: false
+        ankiSettingsNeeded = savedInstanceState?.getBoolean(ANKI_SETTINGS_NEEDED) ?: false
         lastKey = savedInstanceState?.getString(LAST_KEY)
         glasses = G2Connection(this) { glassesState = it }
+        reviewSource = AnkiReview(contentResolver)
+        reviewMedia = ReviewMedia(applicationContext)
         lastKey?.let(glasses::showKey)
         enableEdgeToEdge()
         speech = TextToSpeech(this) { result ->
@@ -106,11 +129,57 @@ class MainActivity : ComponentActivity() {
                     } else {
                         ReviewPrototype(
                             onHardwareTest = { hardwareTest = true },
+                            ankiDecks = ankiDecks,
+                            reviewSource = reviewSource,
+                            reviewMedia = reviewMedia,
+                            ankiSettingsNeeded = ankiSettingsNeeded,
+                            onAnkiAction = ::handleAnkiAction,
                             modifier = contentModifier
                         )
                     }
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshAnkiStatus()
+    }
+
+    private fun refreshAnkiStatus() {
+        ankiCheck?.cancel()
+        ankiCheck = lifecycleScope.launch {
+            if (ankiDecks.status != AnkiDroidAccess.Status.READY) {
+                ankiDecks = AnkiDroidAccess.DeckList(AnkiDroidAccess.Status.CHECKING)
+            }
+            ankiDecks = withContext(Dispatchers.IO) { AnkiDroidAccess.loadDecks(applicationContext) }
+            if (ankiDecks.status == AnkiDroidAccess.Status.READY ||
+                ankiDecks.status == AnkiDroidAccess.Status.NOT_INSTALLED
+            ) ankiSettingsNeeded = false
+        }
+    }
+
+    private fun handleAnkiAction() {
+        when (ankiDecks.status) {
+            AnkiDroidAccess.Status.NOT_INSTALLED -> openExternal(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=${AnkiDroidAccess.PACKAGE}"))
+            )
+            AnkiDroidAccess.Status.NEEDS_PERMISSION -> if (ankiSettingsNeeded) {
+                openExternal(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+            } else {
+                requestAnkiAccess.launch(AnkiDroidAccess.PERMISSION)
+            }
+            AnkiDroidAccess.Status.UNAVAILABLE -> refreshAnkiStatus()
+            else -> Unit
+        }
+    }
+
+    private fun openExternal(intent: Intent) {
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.review_anki_cannot_open, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -172,6 +241,7 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(LAST_KEY, lastKey)
         outState.putBoolean(HARDWARE_TEST, hardwareTest)
+        outState.putBoolean(ANKI_SETTINGS_NEEDED, ankiSettingsNeeded)
         super.onSaveInstanceState(outState)
     }
 
@@ -187,6 +257,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        reviewMedia.stop()
         stopSpeech()
         super.onPause()
     }
