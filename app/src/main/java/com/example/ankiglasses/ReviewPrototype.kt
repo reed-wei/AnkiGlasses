@@ -1,9 +1,8 @@
 package com.example.ankiglasses
 
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,14 +19,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,12 +38,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,26 +53,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.text.HtmlCompat
 import com.example.ankiglasses.ui.theme.AnkiGlassesTheme
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 
 private enum class DimScreen { OFF, CONFIRM, DARK, EXIT }
 
@@ -88,45 +88,143 @@ internal fun ReviewPrototype(
     modifier: Modifier = Modifier,
     ankiDecks: AnkiDroidAccess.DeckList = AnkiDroidAccess.DeckList(AnkiDroidAccess.Status.CHECKING),
     reviewSource: ReviewSource? = null,
-    reviewMedia: ReviewMedia? = null,
+    reviewMedia: CardMediaAccess? = null,
     ankiSettingsNeeded: Boolean = false,
-    onAnkiAction: () -> Unit = {}
+    onAnkiAction: () -> Unit = {},
+    ankiMediaGranted: Boolean = false,
+    mediaSettingsNeeded: Boolean = false,
+    onRequestAnkiMedia: (() -> Unit)? = null,
+    glassesPanel: @Composable () -> Unit = {},
+    onLensPage: (LensPage?) -> Unit = {}
 ) {
     var started by rememberSaveable { mutableStateOf(false) }
     var selectedDeckId by rememberSaveable { mutableLongStateOf(-1L) }
     var dim by rememberSaveable { mutableStateOf(DimScreen.OFF) }
-    val deck = ankiDecks.decks.firstOrNull { it.id == selectedDeckId }
+    var showGlasses by remember { mutableStateOf(false) }
+    val readyToReview = ankiDecks.status == AnkiDroidAccess.Status.READY && ankiMediaGranted
+    val showingReview = started && readyToReview
+    val deck = ankiDecks.decks.firstOrNull { showingReview && it.id == selectedDeckId }
     val session = remember(deck?.id, reviewSource) {
         if (deck != null && reviewSource != null) ReviewSession(reviewSource, deck.id) else null
     }
     val scope = rememberCoroutineScope()
     var audioError by remember(session) { mutableStateOf(false) }
-    val side = session?.side
-    val clips = side?.audio.orEmpty()
-    fun playAudio() {
-        if (reviewMedia != null && clips.isNotEmpty()) {
-            audioError = false
-            scope.launch { reviewMedia.play(clips) { audioError = true } }
+    val cardSide = session?.side
+    val disclosure = cardSide?.frontDisclosure
+    var frontExpanded by remember(session?.card, session?.flipped) { mutableStateOf(false) }
+    val frontLabel = disclosure?.let {
+        if (frontExpanded) stringResource(R.string.review_hide_front) else it.label
+    }
+    val side = if (frontExpanded) disclosure?.expanded ?: cardSide else cardSide
+    var mediaRevision by remember { mutableLongStateOf(0L) }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, reviewMedia) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (reviewMedia != null && event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) mediaRevision++
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    if (showingReview) {
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val previousKeepScreenOn = view.keepScreenOn
+            view.keepScreenOn = true
+            onDispose { view.keepScreenOn = previousKeepScreenOn }
         }
     }
-    val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null && reviewMedia != null) {
-            try {
-                reviewMedia.rememberFolder(uri)
-                playAudio()
-            } catch (error: SecurityException) {
-                android.util.Log.w("ReviewMedia", "Could not keep access to the selected folder", error)
-                audioError = true
+    val cardPreview = remember(cardSide) { cardSide?.let(LensCardPreview::classify) }
+    val imageNames = remember(side, cardPreview) {
+        val phoneImages = side?.let { org.jsoup.Jsoup.parse(it.html).select("img[src]").mapNotNull { image ->
+            localCardImageName(image.attr("src"))
+        } }.orEmpty()
+        (phoneImages + (cardPreview as? LensCardPreview.Rich)?.images.orEmpty()).distinct().take(6)
+    }
+    var cardImages by remember(side, mediaRevision, ankiMediaGranted) {
+        mutableStateOf<Map<String, android.graphics.Bitmap>?>(if (imageNames.isEmpty()) emptyMap() else null)
+    }
+    LaunchedEffect(side, mediaRevision, reviewMedia, ankiMediaGranted) {
+        if (imageNames.isEmpty() || reviewMedia == null) {
+            cardImages = emptyMap()
+        } else {
+            cardImages = try {
+                loadCardImages(imageNames, reviewMedia)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: RuntimeException) {
+                android.util.Log.w("LensCardPreview", "Could not read AnkiDroid card images", error)
+                emptyMap()
             }
         }
     }
+    var scrollOffset by remember(session?.card, cardSide, mediaRevision) { mutableIntStateOf(0) }
+    val lensContent = when {
+        cardPreview is LensCardPreview.Text -> cardPreview.text.ifBlank { stringResource(R.string.review_no_text_preview) }
+        cardPreview == LensCardPreview.Video -> stringResource(R.string.review_lens_video)
+        cardPreview == LensCardPreview.Unsupported -> stringResource(R.string.review_lens_unsupported)
+        cardPreview is LensCardPreview.Rich -> cardPreview.text
+        deck != null -> deck.name
+        ankiDecks.decks.isEmpty() -> stringResource(R.string.review_no_decks)
+        else -> ankiDecks.decks.take(4).joinToString("\n") { it.name }
+    }
+    val decksLabel = stringResource(R.string.review_decks)
+    val syncLabel = stringResource(R.string.review_sync)
+    val ratings = ratingLabels.map { stringResource(it) }
+    val visibleLines = LensTextLayout.VISIBLE_LINES
+    val bodyLines = remember(lensContent) { LensTextLayout.lines(lensContent) }
+    val lastTextOffset = (bodyLines.size - visibleLines).coerceAtLeast(0)
+    val pictures = remember(cardPreview, cardImages) {
+        (cardPreview as? LensCardPreview.Rich)?.images.orEmpty().mapNotNull { cardImages?.get(it) }
+    }
+    val textPositions = if (lensContent.isBlank() && pictures.isNotEmpty()) 0 else lastTextOffset + 1
+    val lastOffset = (textPositions + pictures.size - 1).coerceAtLeast(0)
+    val position = scrollOffset.coerceAtMost(lastOffset)
+    val selectedPicture = pictures.getOrNull(position - textPositions)
+    var picture by remember(selectedPicture) { mutableStateOf<LensImage?>(null) }
+    LaunchedEffect(selectedPicture) {
+        if (selectedPicture != null) {
+            picture = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                LensImage.cardPicture(selectedPicture)
+            }
+        }
+    }
+    val rendering = selectedPicture != null && picture == null
+    val firstLine = position.coerceAtMost(lastTextOffset)
+    val visibleText = bodyLines.drop(firstLine).take(visibleLines).joinToString("\n")
+    val canScrollUp = position > 0
+    val canScrollDown = position < lastOffset
+    fun scrollCard(direction: Int) {
+        scrollOffset = (position + direction).coerceIn(0, lastOffset)
+    }
+    val undoIcon = remember { LensImage.undoIcon() }
+    val page = remember(decksLabel, syncLabel, ratings, visibleText, picture, undoIcon) {
+        LensPage.create(decksLabel, syncLabel, ratings, visibleText, picture, undoIcon = undoIcon)
+    }
+    val readyLabel = stringResource(R.string.review_lens_ready)
+    val setupPage = remember(readyLabel) { LensPage.ready(readyLabel) }
+    LaunchedEffect(showingReview, setupPage, page, rendering) {
+        if (!showingReview) onLensPage(setupPage) else if (!rendering) onLensPage(page)
+    }
+    DisposableEffect(Unit) { onDispose { onLensPage(null) } }
     LaunchedEffect(session) { session?.load() }
-    DisposableEffect(session, side, reviewMedia) {
+    val playingCard = session?.card
+    val playingAnswer = session?.flipped == true
+    val clips = if (playingAnswer) playingCard?.answerAudio.orEmpty() else playingCard?.questionAudio.orEmpty()
+    val replayClips = if (playingAnswer && playingCard?.replayQuestion == true) playingCard.questionAudio + clips else clips
+    fun replayAudio() {
+        val media = reviewMedia ?: return
         audioError = false
+        scope.launch { media.play(replayClips) { audioError = true } }
+    }
+    DisposableEffect(session, playingCard, playingAnswer, reviewMedia) {
         onDispose { reviewMedia?.stop() }
     }
+    LaunchedEffect(session, playingCard, playingAnswer, reviewMedia) {
+        audioError = false
+        if (playingCard?.autoplay == true && clips.isNotEmpty()) reviewMedia?.play(clips) { audioError = true }
+    }
 
-    BackHandler(enabled = started && ankiDecks.status == AnkiDroidAccess.Status.READY) {
+    BackHandler(enabled = showingReview) {
         if (session?.busy == true) return@BackHandler
         when (dim) {
             DimScreen.CONFIRM -> dim = DimScreen.OFF
@@ -136,13 +234,17 @@ internal fun ReviewPrototype(
         }
     }
 
-    if (!started || ankiDecks.status != AnkiDroidAccess.Status.READY) {
+    if (!showingReview) {
         SetupScreen(
             onContinue = { started = true },
             onHardwareTest = onHardwareTest,
             ankiStatus = ankiDecks.status,
             ankiSettingsNeeded = ankiSettingsNeeded,
             onAnkiAction = onAnkiAction,
+            ankiMediaGranted = ankiMediaGranted,
+            mediaSettingsNeeded = mediaSettingsNeeded,
+            onRequestAnkiMedia = onRequestAnkiMedia,
+            glassesPanel = glassesPanel,
             modifier = modifier
         )
         return
@@ -158,130 +260,131 @@ internal fun ReviewPrototype(
         return
     }
 
-    ReviewPage(modifier) {
+    Column(
+        modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                stringResource(R.string.app_name),
+                deck?.name ?: stringResource(R.string.app_name),
                 Modifier.weight(1f),
-                style = MaterialTheme.typography.titleLarge
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
             )
+            TextButton(onClick = { showGlasses = true }) { Text(stringResource(R.string.review_glasses)) }
             OutlinedButton(onClick = { dim = DimScreen.CONFIRM }) {
                 Text(stringResource(R.string.review_dim))
             }
         }
-        Text(stringResource(R.string.review_lens_preview), style = MaterialTheme.typography.labelLarge)
-        val lensLines = when {
-            side != null -> listOf(side.preview.ifBlank { stringResource(R.string.review_no_text_preview) })
-            deck != null -> listOf(deck.name)
-            ankiDecks.decks.isEmpty() -> listOf(stringResource(R.string.review_no_decks))
-            else -> ankiDecks.decks.take(4).map { it.name }
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(0.42f, fill = false), contentAlignment = Alignment.Center) {
+            LensPreview(page, if (picture != null) stringResource(R.string.review_lens_image) else visibleText,
+                Modifier.widthIn(max = maxHeight * 2))
         }
-        LensPreview(lensLines, session?.flipped == true && !session.needsReload)
 
         if (deck == null) {
             Text(stringResource(R.string.review_choose_deck), style = MaterialTheme.typography.headlineSmall)
             if (ankiDecks.decks.isEmpty()) Text(stringResource(R.string.review_no_decks))
-            ankiDecks.decks.forEach { item ->
-                Surface(
-                    onClick = { selectedDeckId = item.id },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer
-                ) {
-                    Text(item.name, Modifier.padding(16.dp))
-                }
-            }
-        } else {
-            Text(deck.name, style = MaterialTheme.typography.titleMedium)
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 132.dp).padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    if (side != null) {
-                        Text(stringResource(if (session.flipped) R.string.review_answer_side else R.string.review_question_side),
-                            style = MaterialTheme.typography.labelLarge)
-                        CardMarkup(side, Modifier.fillMaxWidth())
-                    } else if (session?.message == null) {
-                        Text(stringResource(if (session?.busy == true) R.string.review_loading_cards else R.string.review_no_due_cards))
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ankiDecks.decks.forEach { item ->
+                    Surface(
+                        onClick = { selectedDeckId = item.id },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Text(item.name, Modifier.padding(16.dp))
                     }
                 }
             }
-            session?.message?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+        } else {
+            Surface(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow
+            ) {
+                val cardScroll = androidx.compose.runtime.key(playingCard, playingAnswer) { rememberScrollState() }
+                Column(
+                    modifier = Modifier.fillMaxSize().verticalScroll(cardScroll).testTag("reviewCardBody").padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (session != null && side != null) {
+                        Text(stringResource(if (session.flipped) R.string.review_answer_side else R.string.review_question_side),
+                            style = MaterialTheme.typography.labelLarge)
+                        CardMarkup(side, cardImages.orEmpty(), Modifier.fillMaxWidth())
+                        if (imageNames.isNotEmpty() && cardImages != null && cardImages.orEmpty().size < imageNames.size) {
+                            Text(stringResource(R.string.review_card_images_missing), style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (frontLabel != null) {
+                            OutlinedButton(onClick = { frontExpanded = !frontExpanded }, enabled = !session.busy) {
+                                Text(frontLabel)
+                            }
+                        }
+                        if (audioError) Text(stringResource(R.string.review_audio_failed), color = MaterialTheme.colorScheme.error)
+                    } else if (session?.message == null) {
+                        Text(stringResource(if (session?.busy == true) R.string.review_loading_cards else R.string.review_no_due_cards))
+                    }
+                    session?.message?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+                }
+            }
             if (session != null) {
                 if (session.needsReload || (session.card == null && session.message != null)) {
                     Button(onClick = { scope.launch { session.load() } }, enabled = !session.busy) {
                         Text(stringResource(R.string.review_retry_cards))
                     }
                 } else if (side != null) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { scrollCard(-1) }, enabled = canScrollUp && !session.busy,
+                            modifier = Modifier.weight(1f)) { Text(stringResource(R.string.review_scroll_up)) }
+                        OutlinedButton(onClick = { scrollCard(1) }, enabled = canScrollDown && !session.busy,
+                            modifier = Modifier.weight(1f)) { Text(stringResource(R.string.review_scroll_down)) }
+                    }
                     if (!session.flipped) {
                         Button(onClick = session::flip, enabled = !session.busy, modifier = Modifier.fillMaxWidth()) {
                             Text(stringResource(R.string.review_flip))
                         }
                     } else {
-                        ReviewRating.entries.chunked(2).forEach { ratings ->
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                ratings.forEach { rating ->
-                                    Button(
-                                        onClick = {
-                                            reviewMedia?.stop()
-                                            scope.launch { session.rate(rating) }
-                                        },
-                                        enabled = !session.busy,
-                                        modifier = Modifier.weight(1f)
-                                    ) { Text(stringResource(rating.label)) }
-                                }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            ReviewRating.entries.forEach { rating ->
+                                Button(
+                                    onClick = {
+                                        reviewMedia?.stop()
+                                        scope.launch { session.rate(rating) }
+                                    },
+                                    enabled = !session.busy,
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) { Text(stringResource(rating.label)) }
                             }
                         }
-                    }
-                    if (clips.isNotEmpty() && reviewMedia != null) {
-                        if (!reviewMedia.hasFolder()) {
-                            Text(stringResource(R.string.review_audio_folder_hint), style = MaterialTheme.typography.bodySmall)
-                        }
-                        OutlinedButton(
-                            onClick = { if (reviewMedia.hasFolder()) playAudio() else pickFolder.launch(null) },
-                            enabled = !session.busy,
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text(stringResource(R.string.review_audio)) }
-                        if (reviewMedia.hasFolder()) {
-                            TextButton(onClick = { pickFolder.launch(null) }, enabled = !session.busy) {
-                                Text(stringResource(R.string.review_media_folder))
-                            }
-                        }
-                        if (audioError) Text(stringResource(R.string.review_audio_failed), color = MaterialTheme.colorScheme.error)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            reviewMedia?.stop()
-                            scope.launch { session.skip() }
-                        },
-                        enabled = !session.busy,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text(stringResource(R.string.review_skip)) }
-                }
-                if (session.canUndo && !session.needsReload) {
-                    TextButton(onClick = session::undoSkip, enabled = !session.busy) {
-                        Text(stringResource(R.string.review_undo_skip))
                     }
                 }
             }
-            Spacer(Modifier.weight(1f))
-            OutlinedButton(
-                onClick = { selectedDeckId = -1L }, enabled = session?.busy != true,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(stringResource(R.string.review_decks))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = ::replayAudio, modifier = Modifier.weight(1f),
+                    enabled = reviewMedia != null && replayClips.isNotEmpty() && session?.busy != true) {
+                    Text(stringResource(R.string.review_audio_replay))
+                }
+                OutlinedButton(onClick = { selectedDeckId = -1L }, enabled = session?.busy != true,
+                    modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.review_decks))
+                }
             }
         }
+    }
+
+    if (showGlasses) {
+        AlertDialog(
+            onDismissRequest = { showGlasses = false },
+            title = { Text(stringResource(R.string.review_setup_glasses)) },
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) { glassesPanel() } },
+            confirmButton = { TextButton(onClick = { showGlasses = false }) { Text(stringResource(R.string.review_done)) } }
+        )
     }
 
     if (dim == DimScreen.CONFIRM) {
@@ -319,6 +422,10 @@ private fun SetupScreen(
     ankiStatus: AnkiDroidAccess.Status,
     ankiSettingsNeeded: Boolean,
     onAnkiAction: () -> Unit,
+    ankiMediaGranted: Boolean,
+    mediaSettingsNeeded: Boolean,
+    onRequestAnkiMedia: (() -> Unit)?,
+    glassesPanel: @Composable () -> Unit,
     modifier: Modifier
 ) {
     ReviewPage(modifier) {
@@ -347,7 +454,14 @@ private fun SetupScreen(
                     OutlinedButton(onClick = onAnkiAction) { Text(stringResource(action)) }
                 }
                 HorizontalDivider()
-                SetupItem(R.string.review_setup_glasses, R.string.review_demo_status)
+                SetupItem(R.string.review_setup_media,
+                    if (ankiMediaGranted) R.string.review_anki_ready else R.string.review_anki_permission)
+                if (!ankiMediaGranted) {
+                    Text(stringResource(R.string.review_media_required_hint), style = MaterialTheme.typography.bodySmall)
+                    if (onRequestAnkiMedia != null && ankiStatus == AnkiDroidAccess.Status.READY) {
+                        AnkiMediaAccessButton(mediaSettingsNeeded, onRequestAnkiMedia)
+                    }
+                }
                 HorizontalDivider()
                 SetupItem(R.string.review_setup_controller, R.string.review_optional_status)
             }
@@ -356,12 +470,57 @@ private fun SetupScreen(
             Text(stringResource(R.string.review_only_notice), Modifier.fillMaxWidth().padding(16.dp))
         }
         Spacer(Modifier.weight(1f))
+        glassesPanel()
         Button(onClick = onContinue, modifier = Modifier.fillMaxWidth(),
-            enabled = ankiStatus == AnkiDroidAccess.Status.READY) {
+            enabled = ankiStatus == AnkiDroidAccess.Status.READY && ankiMediaGranted) {
             Text(stringResource(R.string.review_continue))
         }
+
         TextButton(onClick = onHardwareTest, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.review_hardware_test))
+        }
+    }
+}
+
+@Composable
+private fun AnkiMediaAccessButton(settingsNeeded: Boolean, onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick) {
+        Text(stringResource(if (settingsNeeded) R.string.review_anki_settings else R.string.review_grant_anki_media))
+    }
+}
+
+@Composable
+private fun LensPreview(page: LensPage, label: String, modifier: Modifier = Modifier) {
+    val ink = Color(0xFF81F6A2)
+    val line = Color(0xFF2D7E49)
+    BoxWithConstraints(modifier.fillMaxWidth().aspectRatio(2f).testTag("lensGrid")
+        .semantics { contentDescription = label }
+        .background(Color.Black)) {
+        val scale = maxWidth / LensPage.WIDTH
+        val cells = remember(page) { page.previewCells }
+        cells.forEachIndexed { index, cell ->
+            val isCenter = index == cells.lastIndex
+            Surface(
+                modifier = Modifier.offset(x = scale * cell.x, y = scale * cell.y)
+                    .size(scale * cell.width, scale * cell.height).testTag("lensCell$index"),
+                color = Color.Black,
+                border = BorderStroke(1.dp, line)
+            ) {
+                Box(Modifier.padding(2.dp), contentAlignment = if (isCenter) Alignment.TopCenter else Alignment.Center) {
+                    Text(cell.text, color = ink, fontSize = with(LocalDensity.current) { (scale * 22).toSp() },
+                        lineHeight = with(LocalDensity.current) { (scale * 27).toSp() },
+                        textAlign = TextAlign.Center,
+                        maxLines = if (isCenter) 7 else 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                }
+            }
+        }
+        for (slot in LensImageSlot.entries) {
+            val image = page.image(slot) ?: continue
+            Image(image.preview.asImageBitmap(),
+                contentDescription = if (slot == LensImageSlot.UNDO) stringResource(R.string.review_undo) else null,
+                modifier = Modifier.offset(x = scale * slot.x, y = scale * slot.y)
+                    .size(scale * image.preview.width, scale * image.preview.height))
         }
     }
 }
@@ -379,88 +538,26 @@ private fun SetupItem(@StringRes label: Int, @StringRes status: Int) {
 }
 
 @Composable
-private fun CardMarkup(side: ReviewSide, modifier: Modifier) {
+private fun CardMarkup(side: ReviewSide, images: Map<String, android.graphics.Bitmap>, modifier: Modifier) {
     val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
-    val markup = remember(side) { HtmlCompat.fromHtml(side.html, HtmlCompat.FROM_HTML_MODE_COMPACT).trim() }
+    val context = LocalContext.current
+    val maxWidth = with(LocalDensity.current) { 210.dp.roundToPx() }
+    val markup = remember(side, images, maxWidth) {
+        HtmlCompat.fromHtml(side.html, HtmlCompat.FROM_HTML_MODE_COMPACT, { src ->
+            images[localCardImageName(src.orEmpty())]?.let { bitmap ->
+                android.graphics.drawable.BitmapDrawable(context.resources, bitmap).apply {
+                    val width = minOf(bitmap.width, maxWidth)
+                    setBounds(0, 0, width, (bitmap.height * width / bitmap.width).coerceAtLeast(1))
+                }
+            }
+        }, null).trim()
+    }
     if (markup.isNotEmpty()) {
         AndroidView(
             factory = { android.widget.TextView(it).apply { textSize = 22f; gravity = android.view.Gravity.CENTER } },
             modifier = modifier,
             update = { it.text = markup; it.setTextColor(textColor) }
         )
-    }
-}
-
-@Composable
-private fun LensPreview(lines: List<String>, ratingsAvailable: Boolean) {
-    val ink = Color(0xFF81F6A2)
-    val outline = Color(0xFF2D7E49)
-    Surface(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 200.dp).aspectRatio(2f).testTag("lensGrid"),
-        color = Color(0xFF061B10),
-        contentColor = ink,
-        border = BorderStroke(1.dp, outline)
-    ) {
-        Column(Modifier.fillMaxSize().padding(1.dp)) {
-            Row(Modifier.fillMaxWidth().height(28.dp)) {
-                LensCell(R.string.review_decks, Modifier.weight(1f).fillMaxHeight(), ink)
-                VerticalDivider(color = outline)
-                LensCell(R.string.review_sync, Modifier.weight(1f).fillMaxHeight(), ink.copy(alpha = 0.6f))
-            }
-            HorizontalDivider(color = outline)
-            Row(Modifier.fillMaxWidth().weight(1f)) {
-                LensRail(R.string.review_audio, R.string.review_undo, ink, outline, -90f)
-                VerticalDivider(color = outline)
-                Column(
-                    modifier = Modifier.weight(1f).fillMaxHeight().padding(horizontal = 8.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    lines.forEach { LensText(it) }
-                }
-                VerticalDivider(color = outline)
-                LensRail(R.string.review_scroll_up, R.string.review_scroll_down, ink, outline, -90f)
-            }
-            HorizontalDivider(color = outline)
-            Row(Modifier.fillMaxWidth().height(28.dp)) {
-                ratingLabels.forEachIndexed { index, label ->
-                    if (index > 0) VerticalDivider(color = outline)
-                    LensCell(label, Modifier.weight(1f).fillMaxHeight(), if (ratingsAvailable) ink else ink.copy(alpha = 0.6f))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LensText(text: String) {
-    Text(text, style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center,
-        maxLines = 1, overflow = TextOverflow.Ellipsis)
-}
-
-@Composable
-private fun LensRail(@StringRes first: Int, @StringRes second: Int, ink: Color, outline: Color, rotation: Float) {
-    Column(Modifier.width(26.dp).fillMaxHeight()) {
-        LensCell(first, Modifier.weight(1f).fillMaxWidth(), ink, rotation)
-        HorizontalDivider(color = outline)
-        LensCell(second, Modifier.weight(1f).fillMaxWidth(), ink, rotation)
-    }
-}
-
-@Composable
-private fun LensCell(@StringRes label: Int, modifier: Modifier, color: Color, rotation: Float = 0f) {
-    Box(modifier, contentAlignment = Alignment.Center) {
-        val textModifier = if (rotation == 0f) Modifier else Modifier.layout { measurable, constraints ->
-            // Measure against the rail's height before rotating into its narrow width.
-            val text = measurable.measure(Constraints(maxWidth = constraints.maxHeight, maxHeight = constraints.maxWidth))
-            layout(text.height, text.width) {
-                text.placeWithLayer((text.height - text.width) / 2, (text.width - text.height) / 2) {
-                    rotationZ = rotation
-                }
-            }
-        }
-        Text(stringResource(label), textModifier, color = color, style = MaterialTheme.typography.labelSmall,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

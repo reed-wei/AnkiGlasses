@@ -7,19 +7,83 @@ import android.os.SystemClock
 import androidx.core.text.HtmlCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import org.jsoup.Jsoup
+import org.jsoup.nodes.TextNode
+import org.jsoup.select.NodeTraversor
 
 internal data class CardKey(val noteId: Long, val ordinal: Int)
 
-internal data class ReviewSide(val html: String, val audio: List<String>) {
+internal data class ReviewSide(
+    val html: String,
+    val audio: List<String>,
+    val containsScript: Boolean = false,
+    val frontDisclosure: CardFrontDisclosure? = null
+) {
     val preview: String get() = HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_COMPACT).toString().trim()
 
     companion object {
         private val sound = Regex("""\[sound:([^\]\r\n]+)]""", RegexOption.IGNORE_CASE)
         private val hidden = Regex("""<(style|script)\b[^>]*>[\s\S]*?</\1\s*>""", RegexOption.IGNORE_CASE)
+        private val script = Regex("""<script\b""", RegexOption.IGNORE_CASE)
+        private val avReference = Regex("""\[anki:play:([qa]):\d+]""")
+        private val hiddenStyle = Regex("""(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?=;|$)""",
+            RegexOption.IGNORE_CASE)
 
         fun fromAnki(raw: String): ReviewSide {
-            val markup = hidden.replace(raw, "")
-            return ReviewSide(sound.replace(markup, ""), sound.findAll(markup).map { it.groupValues[1] }.toList())
+            if (raw.contains("<button", ignoreCase = true)) {
+                CardFrontDisclosure.extract(raw)?.let { return it.collapsed.copy(frontDisclosure = it) }
+            }
+            return parseMarkup(raw)
+        }
+
+        internal fun parseMarkup(raw: String): ReviewSide {
+            val markup = hidden.replace(raw) { if (it.groupValues[1].equals("style", true)) it.value else "" }
+            val doc = Jsoup.parse(markup)
+            doc.select("audio, button, a.replay-button, a.soundLink, a[href^=playsound:]").remove()
+            val clips = mutableListOf<String>()
+            NodeTraversor.traverse({ node, _ ->
+                if (node is TextNode && node.parent() is org.jsoup.nodes.Element) {
+                    val parent = node.parent() as org.jsoup.nodes.Element
+                    val excluded = (sequenceOf(parent) + parent.parents().asSequence()).any {
+                        it.normalName() in setOf("style", "video", "iframe", "object", "template") ||
+                            it.hasAttr("hidden") || hiddenStyle.containsMatchIn(it.attr("style")) ||
+                            (it.normalName() == "details" && !it.hasAttr("open"))
+                    }
+                    if (!excluded) sound.findAll(node.wholeText).forEach {
+                        localCardImageName(it.groupValues[1])?.let(clips::add)
+                    }
+                }
+            }, doc.body())
+            return ReviewSide(avReference.replace(sound.replace(doc.html(), ""), ""), clips,
+                containsScript = script.containsMatchIn(raw))
+        }
+
+        // The provider substitutes both sides' AV references with [sound:…], including {{FrontSide}}.
+        internal fun audioForSide(markup: String, references: String, side: String): List<String> {
+            var sourceOffset = 0
+            var markupOffset = 0
+            val filtered = StringBuilder()
+            for (ref in avReference.findAll(references)) {
+                val prefix = references.substring(sourceOffset, ref.range.first)
+                if (!markup.startsWith(prefix, markupOffset)) return audioMismatch()
+                filtered.append(prefix)
+                markupOffset += prefix.length
+                val replacement = if (markup.startsWith(ref.value, markupOffset)) ref.value else {
+                    sound.matchAt(markup, markupOffset)?.value ?: return audioMismatch()
+                }
+                if (ref.groupValues[1] == side) filtered.append(replacement)
+                markupOffset += replacement.length
+                sourceOffset = ref.range.last + 1
+            }
+            val tail = references.substring(sourceOffset)
+            if (markup.substring(markupOffset) != tail) return audioMismatch()
+            return fromAnki(filtered.append(tail).toString()).audio.filterNot(LensCardPreview::isVideoFile)
+        }
+
+        private fun audioMismatch(): List<String> {
+            android.util.Log.w("AnkiReview", "Rendered card media references did not match; skipping autoplay")
+            return emptyList()
         }
     }
 }
@@ -29,7 +93,11 @@ internal data class ReviewCard(
     val reps: Int,
     val front: ReviewSide,
     val back: ReviewSide,
-    val shownAt: Long = SystemClock.elapsedRealtime()
+    val shownAt: Long = SystemClock.elapsedRealtime(),
+    val questionAudio: List<String> = front.audio,
+    val answerAudio: List<String> = back.audio,
+    val autoplay: Boolean = true,
+    val replayQuestion: Boolean = true
 )
 
 internal enum class ReviewRating(val ease: Int, val label: Int) {
@@ -40,42 +108,66 @@ internal enum class ReviewRating(val ease: Int, val label: Int) {
 internal enum class RatingResult { SAVED, REJECTED, CHANGED, UNCONFIRMED }
 
 internal interface ReviewSource {
-    suspend fun next(deckId: Long, skipped: Set<CardKey>): ReviewCard?
+    suspend fun next(deckId: Long): ReviewCard?
     suspend fun rate(card: ReviewCard, rating: ReviewRating): RatingResult
 }
 
-internal class AnkiReview(private val resolver: ContentResolver) : ReviewSource {
-    private val root = Uri.parse("content://${AnkiDroidAccess.PACKAGE}.flashcards")
+internal class AnkiReview(private val resolver: ContentResolver, private val root: Uri) : ReviewSource {
     private val schedule = root.buildUpon().appendPath("schedule").build()
 
-    override suspend fun next(deckId: Long, skipped: Set<CardKey>): ReviewCard? = withContext(Dispatchers.IO) {
+    override suspend fun next(deckId: Long): ReviewCard? = withContext(Dispatchers.IO) {
         val next = checkNotNull(resolver.query(
             schedule, arrayOf("note_id", "ord"), "limit=?, deckID=?",
-            arrayOf((skipped.size + 1).toString(), deckId.toString()), null
+            arrayOf("1", deckId.toString()), null
         )) { "AnkiDroid returned no review cursor" }.use { cursor ->
-            val note = cursor.getColumnIndexOrThrow("note_id")
-            val ordinal = cursor.getColumnIndexOrThrow("ord")
-            var candidate: CardKey? = null
-            while (cursor.moveToNext()) {
-                val key = CardKey(cursor.getLong(note), cursor.getInt(ordinal))
-                if (key !in skipped) {
-                    candidate = key
-                    break
-                }
-            }
-            candidate
+            if (cursor.moveToFirst()) CardKey(
+                cursor.getLong(cursor.getColumnIndexOrThrow("note_id")),
+                cursor.getInt(cursor.getColumnIndexOrThrow("ord"))
+            ) else null
         } ?: return@withContext null
 
-        checkNotNull(resolver.query(cardUri(next), arrayOf("question", "answer", "reps"), null, null, null))
+        val columns = arrayOf("question", "answer", "reps", "deck_id", "original_deck_id", "question_simple", "answer_simple")
+        checkNotNull(resolver.query(cardUri(next), columns, null, null, null))
             .use { cursor ->
                 check(cursor.moveToFirst()) { "Scheduled card was not found" }
+                val question = cursor.getString(0)
+                val answer = cursor.getString(1)
+                val front = ReviewSide.fromAnki(question)
+                val back = ReviewSide.fromAnki(answer)
+                val questionAudio = if (front.audio.isEmpty()) emptyList()
+                    else ReviewSide.audioForSide(question, cursor.getString(5), "q")
+                val answerAudio = if (back.audio.isEmpty()) emptyList()
+                    else ReviewSide.audioForSide(answer, cursor.getString(6), "a")
+                val options = if (questionAudio.isNotEmpty() || answerAudio.isNotEmpty()) {
+                    deckAudioOptions(cursor.getLong(4).takeUnless { it == 0L } ?: cursor.getLong(3))
+                } else null
                 ReviewCard(
-                    next,
-                    cursor.getInt(cursor.getColumnIndexOrThrow("reps")),
-                    ReviewSide.fromAnki(cursor.getString(cursor.getColumnIndexOrThrow("question"))),
-                    ReviewSide.fromAnki(cursor.getString(cursor.getColumnIndexOrThrow("answer")))
+                    next, cursor.getInt(2), front, back,
+                    questionAudio = questionAudio,
+                    answerAudio = answerAudio,
+                    autoplay = options?.optBoolean("autoplay", true) == true,
+                    replayQuestion = options?.optBoolean("replayq", true) == true
                 )
             }
+    }
+
+    private fun deckAudioOptions(deckId: Long): JSONObject? {
+        val uri = root.buildUpon().appendPath("decks").appendPath(deckId.toString()).build()
+        return try {
+            val options = resolver.query(uri, arrayOf("options"), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+            if (options == null) {
+                android.util.Log.w("AnkiReview", "No deck audio options returned; skipping autoplay")
+                null
+            } else JSONObject(options)
+        } catch (error: org.json.JSONException) {
+            android.util.Log.w("AnkiReview", "Invalid deck audio options; skipping autoplay", error)
+            null
+        } catch (error: IllegalArgumentException) {
+            android.util.Log.w("AnkiReview", "Could not query deck audio options", error)
+            null
+        }
     }
 
     override suspend fun rate(card: ReviewCard, rating: ReviewRating): RatingResult = withContext(Dispatchers.IO) {

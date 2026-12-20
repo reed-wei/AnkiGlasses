@@ -14,7 +14,7 @@ internal object G2Protocol {
         val optionalReply: Boolean = false
     )
 
-    fun startup(epochSeconds: Long, listName: String): List<Request> {
+    fun startup(epochSeconds: Long, listName: String, initialLabel: String = "AnkiGlasses"): List<Request> {
         fun query(token: Int) = Request(0x80, token, proto {
             uint(1, 4)
             uint(2, token)
@@ -41,7 +41,7 @@ internal object G2Protocol {
             uint(1, 1)
             message(2) {
                 uint(3, 576); uint(4, 288); uint(9, 1); text(10, listName)
-                message(11) { uint(1, 1); uint(3, 1); text(4, "AnkiGlasses") }
+                message(11) { uint(1, 1); uint(3, 1); text(4, initialLabel) }
                 uint(12, 1)
             }
             uint(5, 10_000)
@@ -60,11 +60,40 @@ internal object G2Protocol {
         }
     }
 
-    fun update(token: Int, name: String, content: String) = display(5, token, 9) {
-        uint(1, 1); text(2, name); uint(4, content.encodeToByteArray().size); text(5, content)
+    fun update(token: Int, name: String, content: String, id: Int = 1) = display(5, token, 9) {
+        uint(1, id); text(2, name); uint(4, content.encodeToByteArray().size); text(5, content)
     }
 
     fun heartbeat(token: Int) = display(12, token, 14) {}.copy(optionalReply = true)
+
+    fun reviewPage(token: Int, name: String, page: LensPage) = display(7, token, 7) {
+        uint(1, page.cells.size + LensImageSlot.entries.count { page.image(it) != null })
+        page.cells.forEachIndexed { index, cell ->
+            message(3) {
+                uint(1, cell.x); uint(2, cell.y); uint(3, cell.width); uint(4, cell.height)
+                uint(5, cell.borderWidth); uint(6, 9); uint(8, cell.padding)
+                uint(9, index + 1); text(10, "$name$index")
+                uint(11, if (index == page.cells.lastIndex) 1 else 0)
+                text(12, cell.text)
+            }
+        }
+        for (slot in LensImageSlot.entries) {
+            val image = page.image(slot) ?: continue
+            message(4) {
+                uint(1, slot.x); uint(2, slot.y)
+                uint(3, image.preview.width); uint(4, image.preview.height)
+                uint(5, slot.id); text(6, name + slot.suffix)
+            }
+        }
+    }
+
+    fun imageFragment(
+        token: Int, name: String, slot: LensImageSlot, session: Int, size: Int, index: Int, bytes: ByteArray
+    ) = display(3, token, 5) {
+        uint(1, slot.id); text(2, name + slot.suffix); uint(3, session); uint(4, size)
+        uint(5, 2) // Stock G2 LZ4 block, not an LZ4 frame.
+        uint(6, index); uint(7, bytes.size); raw(8, bytes)
+    }.copy(timeoutMs = 6_000)
 
     private fun display(command: Int, token: Int, field: Int, body: Proto.() -> Unit) =
         Request(DISPLAY, token, proto {
@@ -86,7 +115,10 @@ internal object G2Protocol {
         }
     }
 
-    data class Reply(val service: Int, val token: Int, val updateRejected: Boolean)
+    data class Reply(
+        val service: Int, val token: Int, val updateRejected: Boolean,
+        val imageError: Int? = null, val rebuildError: Int? = null
+    )
 
     class Replies {
         private val fragments = mutableMapOf<Int, Array<ByteArray?>>()
@@ -119,13 +151,16 @@ internal object G2Protocol {
             val checksum = body[body.size - 2].u or (body.last().u shl 8)
             if (crc16(payload) != checksum) return null
             val fields = fields(payload) ?: return null
-            return Reply(service, fields.token ?: return null, fields.rejected)
+            return Reply(service, fields.token ?: return null, fields.rejected, fields.imageError, fields.rebuildError)
         }
     }
 
-    private data class Fields(val token: Int?, val rejected: Boolean)
+    private data class Fields(
+        val token: Int?, val rejected: Boolean, val result: Int?,
+        val imageError: Int?, val rebuildError: Int?
+    )
 
-    private fun fields(payload: ByteArray, resultMessage: Boolean = false): Fields? {
+    private fun fields(payload: ByteArray, resultField: Long? = null): Fields? {
         var index = 0
         fun readVarint(): Long? {
             var value = 0L
@@ -139,6 +174,9 @@ internal object G2Protocol {
         }
         var token: Int? = null
         var rejected = false
+        var result: Int? = null
+        var imageError: Int? = null
+        var rebuildError: Int? = null
         while (index < payload.size) {
             val key = readVarint() ?: return null
             val field = key ushr 3
@@ -146,14 +184,18 @@ internal object G2Protocol {
                 0 -> {
                     val value = readVarint() ?: return null
                     if (field == 2L) token = value.toInt()
-                    if (resultMessage && field == 1L) rejected = value == 9L
+                    if (field == resultField) result = value.toInt()
                 }
                 2 -> {
                     val length = readVarint() ?: return null
                     if (length !in 0L..(payload.size - index).toLong()) return null
                     val end = index + length.toInt()
-                    if (!resultMessage && field == 10L) {
-                        rejected = fields(payload.copyOfRange(index, end), true)?.rejected == true
+                    if (resultField == null) {
+                        when (field) {
+                            6L -> imageError = fields(payload.copyOfRange(index, end), 8)?.result
+                            8L -> rebuildError = fields(payload.copyOfRange(index, end), 1)?.result
+                            10L -> rejected = fields(payload.copyOfRange(index, end), 1)?.result == 9
+                        }
                     }
                     index = end
                 }
@@ -163,7 +205,7 @@ internal object G2Protocol {
             }
             if (index > payload.size) return null
         }
-        return Fields(token, rejected)
+        return Fields(token, rejected, result, imageError, rebuildError)
     }
 
     private val Byte.u: Int get() = toInt() and 255
@@ -197,7 +239,7 @@ internal object G2Protocol {
 
         fun message(field: Int, block: Proto.() -> Unit) = raw(field, proto(block))
 
-        private fun raw(field: Int, value: ByteArray) {
+        fun raw(field: Int, value: ByteArray) {
             varint((field.toLong() shl 3) or 2)
             varint(value.size.toLong())
             bytes.write(value)

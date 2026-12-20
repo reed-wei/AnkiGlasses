@@ -35,8 +35,9 @@ internal class G2Connection(private val context: Context, private val changed: (
     private val devices = linkedMapOf<Device, BluetoothDevice>()
     private var gatt: BluetoothGatt? = null
     private var writer: BluetoothGattCharacteristic? = null
+    private var setup = G2Setup()
     private var timeout: Runnable? = null
-    private var maxWrite = 20
+    private val maxWrite get() = setup.maxWrite
     private var sequence = 0x40
     private var token = 100
     private var replies = G2Protocol.Replies()
@@ -48,6 +49,18 @@ internal class G2Connection(private val context: Context, private val changed: (
     private var pageName = ""
     private var heartbeatDue = false
     private var pending: Pending? = null
+    private var imageMode = false
+    private var latestPage: LensPage? = null
+    private var sentPage: LensPage? = null
+    private val sentImages = mutableMapOf<LensImageSlot, LensImage>()
+    private var reviewPageName = ""
+    private var warmedUp = false
+    private var imageSession = 0
+    private var transfer: ImageTransfer? = null
+
+    private data class ImageTransfer(
+        val slot: LensImageSlot, val image: LensImage, val session: Int, val name: String, var offset: Int = 0
+    )
 
     private class Pending(
         val request: G2Protocol.Request,
@@ -102,9 +115,10 @@ internal class G2Connection(private val context: Context, private val changed: (
         }
     }
 
-    fun connect(device: Device) {
+    fun connect(device: Device, review: Boolean = false) {
         val target = devices[device] ?: return
         close()
+        imageMode = review
         try {
             gatt = target.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
             if (gatt == null) {
@@ -123,19 +137,29 @@ internal class G2Connection(private val context: Context, private val changed: (
         pump()
     }
 
+    fun showReview(page: LensPage?) {
+        latestPage = page
+        if (imageMode) pump()
+    }
+
     fun close() {
         clearDeadline()
         stopScan()
         devices.clear()
         handler.removeCallbacks(heartbeat)
         pending = null
+        imageMode = false
+        warmedUp = false
+        sentPage = null
+        sentImages.clear()
+        transfer = null
         startup.clear()
         writer = null
+        setup = G2Setup()
         pageReady = false
         lastSent = null
         heartbeatDue = false
         alternate = false
-        maxWrite = 20
         sequence = 0x40
         token = 100
         replies = G2Protocol.Replies()
@@ -164,23 +188,22 @@ internal class G2Connection(private val context: Context, private val changed: (
             handle(connection) {
                 if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
                     fail("GATT disconnected ($status)")
-                } else if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    if (connection.requestMtu(247)) {
-                        deadline(10_000) { fail("MTU negotiation timed out") }
-                    } else {
-                        discoverServices(connection)
-                    }
+                } else if (newState == BluetoothProfile.STATE_CONNECTED && setup.connected()) {
+                    discoverServices(connection)
                 }
             }
 
         override fun onMtuChanged(connection: BluetoothGatt, mtu: Int, status: Int) =
             handle(connection) {
-                if (status == BluetoothGatt.GATT_SUCCESS) maxWrite = (mtu - 3).coerceAtLeast(20)
-                discoverServices(connection)
+                // The glasses can negotiate MTU before our client requests it.
+                if (setup.mtuChanged(mtu.takeIf { status == BluetoothGatt.GATT_SUCCESS })) {
+                    startSession()
+                }
             }
 
         override fun onServicesDiscovered(connection: BluetoothGatt, status: Int) =
             handle(connection) {
+                if (!setup.servicesDiscovered()) return@handle
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     fail("Service discovery failed ($status)")
                     return@handle
@@ -204,25 +227,31 @@ internal class G2Connection(private val context: Context, private val changed: (
                 if (!connection.setCharacteristicNotification(notify, true) ||
                     !enableNotifications(connection, descriptor, value)
                 ) {
-                    fail("Could not enable notifications")
+                    fail("Could not enable notifications", R.string.g2_notifications_failed)
                     return@handle
                 }
-                deadline(10_000) { fail("Notification setup timed out") }
+                deadline(10_000) { fail("Notification setup timed out", R.string.g2_notifications_timeout) }
             }
 
         override fun onDescriptorWrite(
             connection: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int
         ) = handle(connection) {
-            if (descriptor.uuid != CCCD) return@handle
+            if (setup.stage != G2Setup.Stage.NOTIFICATIONS || descriptor.uuid != CCCD ||
+                descriptor.characteristic.uuid != NOTIFY
+            ) return@handle
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                fail("Notification setup failed ($status)")
+                fail("Notification setup failed ($status)", R.string.g2_notifications_failed)
                 return@handle
             }
-            clearDeadline()
-            val suffix = (System.nanoTime() and 0xffffff).toString(16)
-            pageName = "ak$suffix"
-            startup = ArrayDeque(G2Protocol.startup(System.currentTimeMillis() / 1000, "al$suffix"))
-            pump()
+            if (!setup.notificationsEnabled()) return@handle
+            if (setup.stage == G2Setup.Stage.READY) {
+                startSession()
+            } else if (connection.requestMtu(247)) {
+                deadline(10_000) { fail("MTU negotiation timed out", R.string.g2_mtu_timeout) }
+            } else if (setup.finishMtu()) {
+                Log.d(TAG, "MTU request did not start; using the default BLE packet size")
+                startSession()
+            }
         }
 
         override fun onCharacteristicWrite(
@@ -272,6 +301,17 @@ internal class G2Connection(private val context: Context, private val changed: (
         }
     }
 
+    private fun startSession() {
+        clearDeadline()
+        val suffix = (System.nanoTime() and 0xffffff).toString(16)
+        pageName = "ak$suffix"
+        startup = ArrayDeque(
+            G2Protocol.startup(System.currentTimeMillis() / 1000, "al$suffix",
+                if (imageMode) context.getString(R.string.review_lens_ready) else "AnkiGlasses")
+        )
+        pump()
+    }
+
     @Suppress("DEPRECATION")
     private fun enableNotifications(
         connection: BluetoothGatt, descriptor: BluetoothGattDescriptor, value: ByteArray
@@ -284,7 +324,9 @@ internal class G2Connection(private val context: Context, private val changed: (
     private fun receive(connection: BluetoothGatt, value: ByteArray) = handle(connection) {
         val current = pending ?: return@handle
         val reply = replies.accept(value) ?: return@handle
-        if (reply.token != current.request.token || reply.service != current.request.service) return@handle
+        if (reply.token != current.request.token || reply.service != current.request.service) {
+            return@handle
+        }
         if (current.written) finish(current, reply) else current.reply = reply
     }
 
@@ -293,15 +335,107 @@ internal class G2Connection(private val context: Context, private val changed: (
         val request = startup.removeFirstOrNull()
         if (request != null) {
             send(request) {
-                if (startup.isEmpty()) rebuild(latest) else pump()
+                if (startup.isNotEmpty()) pump()
+                else if (imageMode) {
+                    pageReady = true
+                    handler.postDelayed(heartbeat, 5_000)
+                    pump()
+                }
+                else rebuild(latest)
             }
         } else if (pageReady && heartbeatDue) {
             heartbeatDue = false
             send(G2Protocol.heartbeat(nextToken())) { pump() }
-        } else if (pageReady && latest != lastSent) {
+        } else if (pageReady && imageMode) {
+            updateReview()
+        } else if (pageReady && !imageMode && latest != lastSent) {
             val key = latest
             send(G2Protocol.update(nextToken(), textName(), key)) { reply ->
                 if (reply == null || reply.updateRejected) rebuild(latest) else delivered(key)
+            }
+        }
+    }
+
+    private fun openReviewPage(page: LensPage) {
+        alternate = !alternate
+        val name = textName()
+        send(G2Protocol.reviewPage(nextToken(), name, page)) { reply ->
+            if (reply == null || reply.rebuildError?.let { it != 6 } == true) {
+                fail("G2 did not confirm the review layout", R.string.g2_connection_failed)
+            } else {
+                reviewPageName = name
+                sentPage = page
+                sentImages.clear()
+                warmedUp = false
+                if (LensImageSlot.entries.none { page.image(it) != null }) {
+                    changed(State(R.string.g2_frame_sent, active = true))
+                }
+                pump()
+            }
+        }
+    }
+
+    private fun updateReview() {
+        val page = latestPage ?: return
+        val sent = sentPage
+        if (sent == null || sent.cells.size != page.cells.size ||
+            LensImageSlot.entries.any { (sent.image(it) == null) != (page.image(it) == null) }
+        ) {
+            transfer = null
+            openReviewPage(page)
+            return
+        }
+        val index = page.cells.indices.firstOrNull { page.cells[it].text != sent.cells[it].text }
+        if (index != null) {
+            val cell = page.cells[index]
+            send(G2Protocol.update(nextToken(), "$reviewPageName$index", cell.text, index + 1)) { reply ->
+                if (reply == null || reply.updateRejected) {
+                    transfer = null
+                    openReviewPage(latestPage ?: page)
+                } else {
+                    sentPage = sent.copy(cells = sent.cells.toMutableList().apply { set(index, cell) })
+                    pump()
+                }
+            }
+            return
+        }
+        val slot = LensImageSlot.entries.firstOrNull {
+            val image = page.image(it)
+            image != null && sentImages[it] !== image
+        } ?: return
+        val image = checkNotNull(page.image(slot))
+        val current = transfer?.takeIf { it.slot == slot && it.image === image } ?: run {
+            imageSession = (imageSession + 1) and 255
+            ImageTransfer(slot, image, imageSession, reviewPageName).also {
+                transfer = it
+                changed(State(R.string.g2_sending_frame, active = true))
+            }
+        }
+        val bytes = current.image.compressed
+        // Keep the application fragment within the one-byte BLE fragment count, even at MTU 23.
+        val fragmentSize = minOf(4_096, (minOf(200, maxWrite - 8) * 255) - 64)
+        val end = minOf(current.offset + fragmentSize, bytes.size)
+        val request = G2Protocol.imageFragment(
+            nextToken(), current.name, current.slot, current.session, bytes.size,
+            current.offset / fragmentSize, bytes.copyOfRange(current.offset, end)
+        )
+        send(request) { reply ->
+            if (reply == null || reply.imageError?.let { it != 4 } == true) {
+                fail("G2 did not confirm compressed image, status ${reply?.imageError}", R.string.g2_image_failed)
+            } else {
+                current.offset = end
+                if (end == bytes.size) {
+                    if (warmedUp) {
+                        sentImages[slot] = image
+                        if (LensImageSlot.entries.all { latestPage?.image(it) === sentImages[it] }) {
+                            changed(State(R.string.g2_frame_sent, active = true))
+                        }
+                    } else {
+                        warmedUp = true
+                    }
+                    transfer = null
+                }
+                pump()
             }
         }
     }
@@ -347,9 +481,11 @@ internal class G2Connection(private val context: Context, private val changed: (
         pending = current
         deadline(request.timeoutMs) {
             when {
-                !current.written -> fail("Timed out writing G2 service ${request.service}")
+                !current.written -> fail("Timed out writing G2 service ${request.service}",
+                    if (imageMode) R.string.g2_image_failed else R.string.g2_connection_failed)
                 request.optionalReply || request.service == G2Protocol.DISPLAY -> finish(current, null)
-                else -> fail("G2 did not accept the display session")
+                else -> fail("G2 display session acknowledgement timed out (${request.service}:${request.token})",
+                    R.string.g2_session_timeout)
             }
         }
         writeFrame(current)

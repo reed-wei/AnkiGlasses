@@ -37,6 +37,8 @@ android {
 }
 
 dependencies {
+    implementation("org.jsoup:jsoup:1.21.2")
+    implementation("org.lz4:lz4-java:1.8.0")
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)

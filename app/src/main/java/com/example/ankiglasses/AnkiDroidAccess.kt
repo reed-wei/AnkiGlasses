@@ -10,8 +10,11 @@ import android.util.Log
 internal object AnkiDroidAccess {
     const val PACKAGE = "com.ichi2.anki"
     const val PERMISSION = "$PACKAGE.permission.READ_WRITE_DATABASE"
+    const val MEDIA_PERMISSION = "$PACKAGE.permission.READ_COLLECTION_MEDIA"
     private const val AUTHORITY = "$PACKAGE.flashcards"
-    private val decksUri = Uri.parse("content://$AUTHORITY/decks")
+    val root: Uri = Uri.parse("content://$AUTHORITY")
+    fun mediaUri(filename: String): Uri =
+        root.buildUpon().appendPath("media").appendPath("files").appendPath(filename).build()
 
     enum class Status { CHECKING, NOT_INSTALLED, NEEDS_PERMISSION, UNAVAILABLE, READY }
 
@@ -33,7 +36,8 @@ internal object AnkiDroidAccess {
             return DeckList(Status.NEEDS_PERMISSION)
         }
         return try {
-            context.contentResolver.query(decksUri, arrayOf("deck_id", "deck_name"), null, null, null)
+            context.contentResolver.query(Uri.withAppendedPath(root, "decks"),
+                arrayOf("deck_id", "deck_name"), null, null, null)
                 ?.use(::readDecks) ?: DeckList(Status.UNAVAILABLE)
         } catch (error: SecurityException) {
             Log.w("AnkiDroidAccess", "AnkiDroid refused deck access", error)

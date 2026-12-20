@@ -17,38 +17,12 @@ internal class ReviewSession(private val source: ReviewSource, private val deckI
         private set
     var needsReload by mutableStateOf(false)
         private set
-    var canUndo by mutableStateOf(false)
-        private set
-
-    private val skipped = linkedMapOf<CardKey, ReviewCard>()
     val side get() = card?.let { if (flipped) it.back else it.front }
 
     suspend fun load() = runOperation { loadNext() }
 
     fun flip() {
         if (!busy && !needsReload && card != null) flipped = true
-    }
-
-    suspend fun skip() = runOperation {
-        val current = card ?: return@runOperation
-        if (needsReload) return@runOperation
-        skipped[current.key] = current
-        try {
-            loadNext()
-        } catch (error: Exception) {
-            skipped.remove(current.key)
-            throw error
-        }
-        canUndo = true
-    }
-
-    fun undoSkip() {
-        if (busy || needsReload) return
-        val last = skipped.entries.lastOrNull() ?: return
-        val restored = last.value
-        skipped.remove(last.key)
-        canUndo = skipped.isNotEmpty()
-        show(restored)
     }
 
     suspend fun rate(rating: ReviewRating) = runOperation {
@@ -69,7 +43,7 @@ internal class ReviewSession(private val source: ReviewSource, private val deckI
     }
 
     private suspend fun loadNext() {
-        show(source.next(deckId, skipped.keys.toSet()))
+        show(source.next(deckId))
     }
 
     private fun show(next: ReviewCard?) {
