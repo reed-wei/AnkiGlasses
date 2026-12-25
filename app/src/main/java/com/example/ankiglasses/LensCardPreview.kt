@@ -13,6 +13,7 @@ internal sealed interface LensCardPreview {
     data object Unsupported : LensCardPreview
 
     companion object {
+        internal const val AUDIO_ICON = "\u266A"
         private val videoFile = Regex("""\.(mp4|webm|mov|m4v|ogv|avi|mkv)$""", RegexOption.IGNORE_CASE)
         fun isVideoFile(name: String): Boolean = videoFile.containsMatchIn(name)
         private val videoHost = Regex("""(?:^|\.)(youtube(?:-nocookie)?\.com|youtu\.be|vimeo\.com|bilibili\.com)$""", RegexOption.IGNORE_CASE)
@@ -30,8 +31,14 @@ internal sealed interface LensCardPreview {
                     videoHost.containsMatchIn(host.lowercase(java.util.Locale.ROOT))
                 }
             ) return Video
-            fun textFallback(): LensCardPreview {
+            fun previewText(): String {
                 val text = readableText(doc)
+                return if (side.audio.isNotEmpty() || side.hasAudioControl) {
+                    if (text.isBlank()) AUDIO_ICON else "$text $AUDIO_ICON"
+                } else text
+            }
+            fun textFallback(): LensCardPreview {
+                val text = previewText()
                 return if (text.isBlank()) Unsupported else Text(text)
             }
             if (side.containsScript || doc.selectFirst("script, iframe, object, embed, canvas, svg, math, input, form, link") != null ||
@@ -51,7 +58,7 @@ internal sealed interface LensCardPreview {
             val names = images.map { image ->
                 localCardImageName(image.attr("src")) ?: return textFallback()
             }
-            return Rich(readableText(doc), names)
+            return Rich(previewText(), names)
         }
 
         private fun readableText(doc: org.jsoup.nodes.Document): String {

@@ -23,7 +23,32 @@ internal object LensTextLayout {
         return if (text.isBlank()) " " else " ".repeat(((innerWidth - width(text)) / (2 * SPACE)).coerceAtLeast(0)) + text
     }
 
-    fun lines(text: String): List<String> = text.lines().flatMap { paragraph ->
+    fun fitLine(text: String, maxWidth: Int = 450): String {
+        return fitLine(text, maxWidth, ::width)
+    }
+
+    fun fitDeckName(text: String, maxWidth: Int): String =
+        fitLine(text.lines().joinToString(" "), maxWidth, ::deckNameWidth)
+
+    // Leave room for the firmware's per-glyph rounding and wider fallback glyphs.
+    private fun deckNameWidth(text: String): Int = text.codePoints().map { ch ->
+        if (ch in 32..126) (ascii[ch - 32] + 15) / 16 else 27
+    }.sum()
+
+    private fun fitLine(text: String, maxWidth: Int, measure: (String) -> Int): String {
+        var end = 0
+        var clippedEnd = 0
+        while (end < text.length) {
+            val next = end + Character.charCount(text.codePointAt(end))
+            val prefix = text.substring(0, next)
+            if (measure(prefix) > maxWidth) return text.substring(0, clippedEnd).trimEnd() + "..."
+            if (measure(prefix + "...") <= maxWidth) clippedEnd = next
+            end = next
+        }
+        return text
+    }
+
+    fun lines(text: String, maxWidth: Int = 450): List<String> = text.lines().flatMap { paragraph ->
         buildList {
             var remaining = paragraph.trim()
             if (remaining.isEmpty()) add("")
@@ -32,7 +57,7 @@ internal object LensTextLayout {
                 var space = -1
                 while (end < remaining.length) {
                     val next = end + Character.charCount(remaining.codePointAt(end))
-                    if (width(remaining.substring(0, next)) > 450) break
+                    if (width(remaining.substring(0, next)) > maxWidth && end > 0) break
                     if (remaining[end].isWhitespace()) space = end
                     end = next
                 }
@@ -43,5 +68,4 @@ internal object LensTextLayout {
         }
     }
 
-    const val VISIBLE_LINES = 7
 }

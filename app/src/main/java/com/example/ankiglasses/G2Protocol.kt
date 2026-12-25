@@ -66,25 +66,68 @@ internal object G2Protocol {
 
     fun heartbeat(token: Int) = display(12, token, 14) {}.copy(optionalReply = true)
 
+    fun brightness(token: Int, level: Int): Request {
+        require(level in 1..100)
+        return Request(0x09, token, proto {
+            uint(1, 1)
+            uint(2, token)
+            message(3) { message(1) { uint(1, 0); uint(2, level) } }
+        }, timeoutMs = 2_500, optionalReply = true)
+    }
+
+    fun readBrightness(token: Int) = Request(0x09, token, proto {
+        uint(1, 2)
+        uint(2, token)
+        message(4) { uint(1, 1) }
+    }, timeoutMs = 2_500, optionalReply = true)
+
+    fun readBattery(token: Int) = Request(0x09, token, proto {
+        uint(1, 2); uint(2, token)
+    }, timeoutMs = 2_500, optionalReply = true)
+
     fun reviewPage(token: Int, name: String, page: LensPage) = display(7, token, 7) {
-        uint(1, page.cells.size + LensImageSlot.entries.count { page.image(it) != null })
+        val layerZoom = page.cells.singleOrNull() == LensZoom.capture
+        val hasSeparateCapture = page.cells.size > 1
+        val layered = hasSeparateCapture || layerZoom
+        val captureCount = if (hasSeparateCapture) 1 else 0
+        uint(1, page.cells.size + captureCount + LensImageSlot.entries.count { page.imageGeometry(it) != null })
+        fun Proto.writeImage(slot: LensImageSlot) {
+            val bounds = page.imageGeometry(slot) ?: return
+            message(4) {
+                uint(1, bounds.x); uint(2, bounds.y)
+                uint(3, bounds.width); uint(4, bounds.height)
+                uint(5, slot.id); text(6, name + slot.suffix)
+                // Even's native EvenHub codec uses field 7 for image zOrderIndex.
+                if (layered) uint(7, captureCount + when (slot) {
+                    LensImageSlot.CARD -> 1
+                    LensImageSlot.CONTROLS_TOP -> 2
+                    LensImageSlot.CONTROLS_BOTTOM -> 3
+                    LensImageSlot.CARD_BOTTOM -> 4
+                })
+            }
+        }
         page.cells.forEachIndexed { index, cell ->
             message(3) {
                 uint(1, cell.x); uint(2, cell.y); uint(3, cell.width); uint(4, cell.height)
-                uint(5, cell.borderWidth); uint(6, 9); uint(8, cell.padding)
+                uint(5, cell.borderWidth); uint(6, 9)
+                if (cell.borderRadius > 0) uint(7, cell.borderRadius)
+                uint(8, cell.padding)
                 uint(9, index + 1); text(10, "$name$index")
-                uint(11, if (index == page.cells.lastIndex) 1 else 0)
+                if (!hasSeparateCapture && index == page.cells.lastIndex) uint(11, 1)
                 text(12, cell.text)
+                if (layered) uint(13, if (layerZoom) 0 else 6 + index)
             }
         }
-        for (slot in LensImageSlot.entries) {
-            val image = page.image(slot) ?: continue
-            message(4) {
-                uint(1, slot.x); uint(2, slot.y)
-                uint(3, image.preview.width); uint(4, image.preview.height)
-                uint(5, slot.id); text(6, name + slot.suffix)
+        if (hasSeparateCapture) {
+            // Capture gestures on a non-scrolling blank container behind the controls.
+            message(3) {
+                uint(3, 32); uint(4, 32)
+                uint(2, LensPage.STATUS_HEIGHT)
+                uint(9, page.cells.size + 1); text(10, "${name}input")
+                uint(11, 1); text(12, " "); uint(13, 1)
             }
         }
+        LensImageSlot.entries.forEach { writeImage(it) }
     }
 
     fun imageFragment(
@@ -117,24 +160,33 @@ internal object G2Protocol {
 
     data class Reply(
         val service: Int, val token: Int, val updateRejected: Boolean,
-        val imageError: Int? = null, val rebuildError: Int? = null
+        val imageError: Int? = null, val rebuildError: Int? = null, val brightness: Int? = null,
+        val battery: Int? = null
     )
 
-    class Replies {
+    data class InputEvent(val type: Int, val source: Int?, val channel: String)
+
+    class Replies(private val onInput: ((InputEvent) -> Unit)? = null) {
         private val fragments = mutableMapOf<Int, Array<ByteArray?>>()
 
         fun accept(frame: ByteArray): Reply? {
-            if (frame.size < 8 || frame[0].u != 0xaa || frame[1].u !in listOf(0x12, 0x21) ||
-                frame[7].u == 1
-            ) return null
+            if (frame.size < 8 || frame[0].u != 0xaa) return null
+            val eventFrame = onInput != null && frame[6].u == DISPLAY &&
+                frame[1].u in listOf(0x12, 0x14, 0x15) && (frame[7].u and 0xde) == 0
+            val batteryFrame = frame[6].u == 0x09 && frame[1].u in listOf(0x12, 0x14, 0x15) &&
+                frame[7].u in 0..1
+            val replyFrame = frame[7].u != 1 && frame[1].u in listOf(0x12, 0x21)
+            if (!eventFrame && !batteryFrame && !replyFrame) return null
             val size = frame[3].u
             val count = frame[4].u
             val index = frame[5].u
-            if (index !in 1..count || frame.size != 8 + size) return null
+            val frameEnd = 8 + size
+            if (index !in 1..count || frame.size < frameEnd ||
+                (!eventFrame && !batteryFrame && frame.size != frameEnd)) return null
             val service = frame[6].u
-            val piece = frame.copyOfRange(8, frame.size)
+            val piece = frame.copyOfRange(8, frameEnd)
             val body = if (count == 1) piece else {
-                val key = (service shl 8) or frame[2].u
+                val key = (service shl 24) or (frame[1].u shl 16) or (frame[7].u shl 8) or frame[2].u
                 if (index == 1) {
                     if (fragments.size >= 8) fragments.clear()
                     fragments[key] = arrayOfNulls(count)
@@ -150,14 +202,70 @@ internal object G2Protocol {
             val payload = body.copyOf(body.size - 2)
             val checksum = body[body.size - 2].u or (body.last().u shl 8)
             if (crc16(payload) != checksum) return null
+            if (eventFrame && onInput != null) {
+                inputEvent(payload)?.let {
+                    onInput.invoke(it)
+                    return null
+                }
+                if (!replyFrame || frameEnd != frame.size) return null
+            }
             val fields = fields(payload) ?: return null
-            return Reply(service, fields.token ?: return null, fields.rejected, fields.imageError, fields.rebuildError)
+            if (batteryFrame && fields.battery != null) {
+                return Reply(service, fields.token ?: -1, false, battery = fields.battery)
+            }
+            if (!replyFrame || frameEnd != frame.size) return null
+            return Reply(service, fields.token ?: return null, fields.rejected, fields.imageError, fields.rebuildError,
+                fields.brightness.takeIf { service == 0x09 }, fields.battery.takeIf { service == 0x09 })
+        }
+
+        private fun inputEvent(payload: ByteArray): InputEvent? {
+            val root = inputFields(payload) ?: return null
+            if (root[1] != 2L) return null
+            val body = (root[13] as? ByteArray)?.let(::inputFields) ?: return null
+            val branch = body.keys.singleOrNull() ?: return null
+            val event = (body[branch] as? ByteArray)?.let(::inputFields) ?: return null
+            val typeField = when (branch) { 1 -> 5; 2 -> 3; 3 -> 1; else -> return null }
+            val type = if (typeField in event) event[typeField] as? Long ?: return null else 0L
+            if (type !in 0..Int.MAX_VALUE.toLong() || type == 8L) return null // IMU samples are not gestures.
+            val source = if (branch == 3) (event[2] as? Long)?.takeIf { it in 1..3 }?.toInt() else null
+            return InputEvent(type.toInt(), source, when (branch) { 1 -> "list"; 2 -> "text"; else -> "system" })
+        }
+
+        private fun inputFields(bytes: ByteArray): Map<Int, Any>? {
+            var offset = 0
+            fun varint(): Long? {
+                var result = 0L
+                for (shift in 0..63 step 7) {
+                    if (offset >= bytes.size) return null
+                    val value = bytes[offset++].u
+                    if (shift == 63 && value > 1) return null
+                    result = result or ((value and 127).toLong() shl shift)
+                    if (value < 128) return result
+                }
+                return null
+            }
+            val result = mutableMapOf<Int, Any>()
+            while (offset < bytes.size) {
+                val key = varint() ?: return null
+                if (key !in 8..0xffffffffL) return null
+                val value: Any = when ((key and 7).toInt()) {
+                    0 -> varint() ?: return null
+                    2 -> {
+                        val length = varint() ?: return null
+                        if (length !in 0..(bytes.size - offset).toLong()) return null
+                        bytes.copyOfRange(offset, offset + length.toInt()).also { offset += it.size }
+                    }
+                    else -> return null
+                }
+                if (result.put((key ushr 3).toInt(), value) != null) return null
+            }
+            return result
         }
     }
 
     private data class Fields(
         val token: Int?, val rejected: Boolean, val result: Int?,
-        val imageError: Int?, val rebuildError: Int?
+        val imageError: Int?, val rebuildError: Int?, val brightness: Int?, val battery: Int?
     )
 
     private fun fields(payload: ByteArray, resultField: Long? = null): Fields? {
@@ -177,6 +285,8 @@ internal object G2Protocol {
         var result: Int? = null
         var imageError: Int? = null
         var rebuildError: Int? = null
+        var brightness: Int? = null
+        var battery: Int? = null
         while (index < payload.size) {
             val key = readVarint() ?: return null
             val field = key ushr 3
@@ -192,6 +302,11 @@ internal object G2Protocol {
                     val end = index + length.toInt()
                     if (resultField == null) {
                         when (field) {
+                            4L -> {
+                                val detail = payload.copyOfRange(index, end)
+                                battery = fields(detail, 12)?.result?.takeIf { it in 0..100 }
+                                if (battery == null) brightness = fields(detail, 2)?.result?.takeIf { it in 0..100 }
+                            }
                             6L -> imageError = fields(payload.copyOfRange(index, end), 8)?.result
                             8L -> rebuildError = fields(payload.copyOfRange(index, end), 1)?.result
                             10L -> rejected = fields(payload.copyOfRange(index, end), 1)?.result == 9
@@ -205,7 +320,7 @@ internal object G2Protocol {
             }
             if (index > payload.size) return null
         }
-        return Fields(token, rejected, result, imageError, rebuildError)
+        return Fields(token, rejected, result, imageError, rebuildError, brightness, battery)
     }
 
     private val Byte.u: Int get() = toInt() and 255

@@ -18,7 +18,8 @@ internal data class ReviewSide(
     val html: String,
     val audio: List<String>,
     val containsScript: Boolean = false,
-    val frontDisclosure: CardFrontDisclosure? = null
+    val frontDisclosure: CardFrontDisclosure? = null,
+    val hasAudioControl: Boolean = false
 ) {
     val preview: String get() = HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_COMPACT).toString().trim()
 
@@ -40,23 +41,30 @@ internal data class ReviewSide(
         internal fun parseMarkup(raw: String): ReviewSide {
             val markup = hidden.replace(raw) { if (it.groupValues[1].equals("style", true)) it.value else "" }
             val doc = Jsoup.parse(markup)
-            doc.select("audio, button, a.replay-button, a.soundLink, a[href^=playsound:]").remove()
+            fun isVisible(element: org.jsoup.nodes.Element) =
+                (sequenceOf(element) + element.parents().asSequence()).none {
+                    it.normalName() in setOf("style", "video", "iframe", "object", "template") ||
+                        it.hasAttr("hidden") || hiddenStyle.containsMatchIn(it.attr("style")) ||
+                        (it.normalName() == "details" && !it.hasAttr("open"))
+                }
+            val audioControls = doc.select("audio, a.replay-button, a.soundLink, a[href^=playsound:]")
+            var hasAudioControl = audioControls.any(::isVisible)
+            audioControls.remove()
+            doc.select("button").remove()
             val clips = mutableListOf<String>()
             NodeTraversor.traverse({ node, _ ->
                 if (node is TextNode && node.parent() is org.jsoup.nodes.Element) {
                     val parent = node.parent() as org.jsoup.nodes.Element
-                    val excluded = (sequenceOf(parent) + parent.parents().asSequence()).any {
-                        it.normalName() in setOf("style", "video", "iframe", "object", "template") ||
-                            it.hasAttr("hidden") || hiddenStyle.containsMatchIn(it.attr("style")) ||
-                            (it.normalName() == "details" && !it.hasAttr("open"))
-                    }
-                    if (!excluded) sound.findAll(node.wholeText).forEach {
-                        localCardImageName(it.groupValues[1])?.let(clips::add)
+                    if (isVisible(parent)) {
+                        if (avReference.containsMatchIn(node.wholeText)) hasAudioControl = true
+                        sound.findAll(node.wholeText).forEach {
+                            localCardImageName(it.groupValues[1])?.let(clips::add)
+                        }
                     }
                 }
             }, doc.body())
             return ReviewSide(avReference.replace(sound.replace(doc.html(), ""), ""), clips,
-                containsScript = script.containsMatchIn(raw))
+                containsScript = script.containsMatchIn(raw), hasAudioControl = hasAudioControl)
         }
 
         // The provider substitutes both sides' AV references with [sound:…], including {{FrontSide}}.
@@ -97,7 +105,9 @@ internal data class ReviewCard(
     val questionAudio: List<String> = front.audio,
     val answerAudio: List<String> = back.audio,
     val autoplay: Boolean = true,
-    val replayQuestion: Boolean = true
+    val replayQuestion: Boolean = true,
+    val nextReviewTimes: List<String> = emptyList(),
+    val deckId: Long? = null
 )
 
 internal enum class ReviewRating(val ease: Int, val label: Int) {
@@ -108,26 +118,81 @@ internal enum class ReviewRating(val ease: Int, val label: Int) {
 internal enum class RatingResult { SAVED, REJECTED, CHANGED, UNCONFIRMED }
 
 internal interface ReviewSource {
+    suspend fun selectDeck(deckId: Long)
     suspend fun next(deckId: Long): ReviewCard?
     suspend fun rate(card: ReviewCard, rating: ReviewRating): RatingResult
+    suspend fun undo(card: ReviewCard): Boolean = false
+    suspend fun deckCounts(deckId: Long): AnkiDroidAccess.DeckCounts? = null
+    suspend fun nextAfterSync(deckId: Long): ReviewCard? = next(deckId)
+    suspend fun deckInfo(deckId: Long): AnkiDroidAccess.Deck? = null
+    suspend fun openDeckAfterSync(deckId: Long) = selectDeck(deckId)
 }
 
 internal class AnkiReview(private val resolver: ContentResolver, private val root: Uri) : ReviewSource {
     private val schedule = root.buildUpon().appendPath("schedule").build()
+    private val selectedDeck = root.buildUpon().appendPath("selected_deck").build()
+    private val undo = root.buildUpon().appendPath("undo").build()
+
+    override suspend fun deckCounts(deckId: Long): AnkiDroidAccess.DeckCounts? = withContext(Dispatchers.IO) {
+        val uri = root.buildUpon().appendPath("decks").appendPath(deckId.toString()).build()
+        resolver.query(uri, arrayOf("deck_count"), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0)?.let(AnkiDroidAccess::parseDeckCounts) else null
+        }
+    }
+
+    override suspend fun deckInfo(deckId: Long): AnkiDroidAccess.Deck? = withContext(Dispatchers.IO) {
+        val uri = root.buildUpon().appendPath("decks").appendPath(deckId.toString()).build()
+        resolver.query(uri, arrayOf("deck_id", "deck_name", "deck_count"), null, null, null)
+            ?.use { AnkiDroidAccess.readDecks(it).decks.singleOrNull() }
+    }
+
+    override suspend fun selectDeck(deckId: Long) = withContext(Dispatchers.IO) {
+        if (currentDeckId() != deckId) {
+            writeSelectedDeck(deckId)
+        }
+    }
+
+    override suspend fun openDeckAfterSync(deckId: Long) = withContext(Dispatchers.IO) {
+        writeSelectedDeck(deckId)
+    }
+
+    private fun writeSelectedDeck(deckId: Long) {
+        val values = ContentValues().apply { put("deck_id", deckId) }
+        check(resolver.update(selectedDeck, values, null, null) == 1) {
+            "AnkiDroid could not select the review deck"
+        }
+    }
+
+    private fun currentDeckId(): Long =
+        checkNotNull(resolver.query(selectedDeck, arrayOf("deck_id"), null, null, null)).use {
+            check(it.moveToFirst()) { "AnkiDroid has no selected deck" }
+            it.getLong(0)
+        }
 
     override suspend fun next(deckId: Long): ReviewCard? = withContext(Dispatchers.IO) {
-        val next = checkNotNull(resolver.query(
-            schedule, arrayOf("note_id", "ord"), "limit=?, deckID=?",
-            arrayOf("1", deckId.toString()), null
+        check(currentDeckId() == deckId) { "AnkiDroid's selected deck changed during review" }
+        fetchNext()
+    }
+
+    override suspend fun nextAfterSync(deckId: Long): ReviewCard? = withContext(Dispatchers.IO) {
+        // Inspect AnkiDroid's current queue without temporarily switching decks.
+        fetchNext()
+    }
+
+    private fun fetchNext(): ReviewCard? {
+        // Passing deckID makes older providers select and restore the deck around each fetch.
+        val (next, times) = checkNotNull(resolver.query(
+            schedule, arrayOf("note_id", "ord", "next_review_times"), "limit=?",
+            arrayOf("1"), null
         )) { "AnkiDroid returned no review cursor" }.use { cursor ->
             if (cursor.moveToFirst()) CardKey(
                 cursor.getLong(cursor.getColumnIndexOrThrow("note_id")),
                 cursor.getInt(cursor.getColumnIndexOrThrow("ord"))
-            ) else null
-        } ?: return@withContext null
+            ) to parseNextReviewTimes(cursor.getString(2)) else null
+        } ?: return null
 
         val columns = arrayOf("question", "answer", "reps", "deck_id", "original_deck_id", "question_simple", "answer_simple")
-        checkNotNull(resolver.query(cardUri(next), columns, null, null, null))
+        return checkNotNull(resolver.query(cardUri(next), columns, null, null, null))
             .use { cursor ->
                 check(cursor.moveToFirst()) { "Scheduled card was not found" }
                 val question = cursor.getString(0)
@@ -146,7 +211,9 @@ internal class AnkiReview(private val resolver: ContentResolver, private val roo
                     questionAudio = questionAudio,
                     answerAudio = answerAudio,
                     autoplay = options?.optBoolean("autoplay", true) == true,
-                    replayQuestion = options?.optBoolean("replayq", true) == true
+                    replayQuestion = options?.optBoolean("replayq", true) == true,
+                    nextReviewTimes = times,
+                    deckId = cursor.getLong(3)
                 )
             }
     }
@@ -171,13 +238,15 @@ internal class AnkiReview(private val resolver: ContentResolver, private val roo
     }
 
     override suspend fun rate(card: ReviewCard, rating: ReviewRating): RatingResult = withContext(Dispatchers.IO) {
+        val elapsed = (SystemClock.elapsedRealtime() - card.shownAt).coerceAtLeast(0)
         if (reps(card.key) != card.reps) return@withContext RatingResult.CHANGED
         val update = ContentValues().apply {
             put("note_id", card.key.noteId)
             put("ord", card.key.ordinal)
             put("answer_ease", rating.ease)
-            put("time_taken", (SystemClock.elapsedRealtime() - card.shownAt).coerceAtLeast(0))
+            put("time_taken", elapsed)
         }
+
         try {
             val updated = resolver.update(schedule, update, null, null)
             if (updated == 0) return@withContext RatingResult.REJECTED
@@ -187,6 +256,22 @@ internal class AnkiReview(private val resolver: ContentResolver, private val roo
         } catch (error: RuntimeException) {
             android.util.Log.w("AnkiReview", "Could not confirm the submitted rating", error)
             RatingResult.UNCONFIRMED
+        }
+    }
+
+    override suspend fun undo(card: ReviewCard): Boolean = withContext(Dispatchers.IO) {
+        if (reps(card.key) != card.reps + 1) return@withContext false
+        resolver.update(undo, ContentValues(), null, null) == 1 && reps(card.key) == card.reps
+    }
+
+    internal companion object {
+        fun parseNextReviewTimes(raw: String?): List<String> = try {
+            val array = org.json.JSONArray(raw ?: "[]")
+            if (array.length() != ReviewRating.entries.size) emptyList()
+            else List(array.length()) { array.getString(it) }
+        } catch (error: org.json.JSONException) {
+            android.util.Log.w("AnkiReview", "Invalid next review times returned by AnkiDroid", error)
+            emptyList()
         }
     }
 

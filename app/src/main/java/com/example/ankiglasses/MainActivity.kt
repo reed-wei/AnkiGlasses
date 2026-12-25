@@ -15,6 +15,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -23,6 +24,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -33,6 +35,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -47,7 +50,11 @@ import com.example.ankiglasses.ui.theme.AnkiGlassesTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import java.util.Locale
 
 private const val LAST_KEY = "last_key"
@@ -56,6 +63,15 @@ private const val ANKI_SETTINGS_NEEDED = "anki_settings_needed"
 private const val MEDIA_SETTINGS_NEEDED = "media_settings_needed"
 
 class MainActivity : ComponentActivity() {
+    override fun attachBaseContext(newBase: android.content.Context) {
+        val language = newBase.getSharedPreferences("lens_configuration", MODE_PRIVATE)
+            .getString("language", "en") ?: "en"
+        val localized = android.content.res.Configuration(newBase.resources.configuration).apply {
+            setLocale(Locale.forLanguageTag(language))
+        }
+        super.attachBaseContext(newBase.createConfigurationContext(localized))
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastKey by mutableStateOf<String?>(null)
     private var speechStatus by mutableStateOf<Int?>(R.string.speech_starting)
@@ -63,10 +79,26 @@ class MainActivity : ComponentActivity() {
     private var speechReady = false
     private var utteranceId = 0L
     private var glassesState by mutableStateOf(G2Connection.State())
+    private var glassesBattery by mutableStateOf<Int?>(null)
+    private var ringBattery by mutableStateOf<Int?>(null)
+    private lateinit var ringBatteryReader: R1BatteryReader
+    private var ringBatteryJob: Job? = null
+    private var reconnectAttempt by mutableStateOf(0)
+    private var reconnectJob: Job? = null
+    private var syncHandoff: Job? = null
+    private var stopped = false
+    private var startupReconnectStarted = false
     private lateinit var glasses: G2Connection
     private lateinit var reviewMedia: ReviewMedia
     private lateinit var reviewSource: AnkiReview
     private var hardwareTest by mutableStateOf(false)
+    private var ringTest by mutableStateOf(false)
+    private var onControllerSignal: ((ControllerSignal) -> Boolean)? = null
+    private var captureControllerInput: ((ControllerSignal) -> Unit)? = null
+    private lateinit var configuration: ReviewConfiguration
+    private val controllerAxes = ControllerAxes()
+    private val handledControllerKeys = mutableSetOf<Pair<Int, Int>>()
+    private var ringEvents by mutableStateOf(emptyList<Pair<String, G2Protocol.InputEvent>>())
     private var ankiDecks by mutableStateOf(AnkiDroidAccess.DeckList(AnkiDroidAccess.Status.CHECKING))
     private var ankiSettingsNeeded by mutableStateOf(false)
     private var mediaSettingsNeeded by mutableStateOf(false)
@@ -101,15 +133,68 @@ class MainActivity : ComponentActivity() {
         else requestBluetooth.launch(bluetoothPermissions())
     }
 
+    private fun dispatchReviewInput(event: G2Protocol.InputEvent) {
+        ControllerSignal.fromRing(event)?.let(::dispatchControllerSignal)
+    }
+
+    private fun dispatchControllerSignal(signal: ControllerSignal): Boolean {
+        captureControllerInput?.let { it(signal); return true }
+        return onControllerSignal?.invoke(signal) == true
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun tryStartupReconnect() {
+        if (startupReconnectStarted || hardwareTest || ringTest) return
+        startupReconnectStarted = true
+        if (!hasBluetoothPermissions()) return
+        val target = try {
+            glasses.reconnectTarget()
+        } catch (error: SecurityException) {
+            android.util.Log.w("AnkiGlasses", "Bluetooth access lost before startup reconnect", error)
+            null
+        } ?: return
+        reconnectAttempt = 1
+        reconnectJob = lifecycleScope.launch {
+            var attempts = 0
+            try {
+                reconnectTwice {
+                    reconnectAttempt = ++attempts
+                    if (attempts > 1) delay(750)
+                    val ready = withTimeoutOrNull(40_000L) {
+                        suspendCancellableCoroutine<Boolean> { continuation ->
+                            glasses.reconnect(target, ::dispatchReviewInput) {
+                                if (continuation.isActive) continuation.resume(it)
+                            }
+                        }
+                    }
+                    if (ready == null) glasses.close()
+                    ready == true
+                }
+            } finally {
+                reconnectAttempt = 0
+            }
+        }
+    }
+
+    private fun cancelStartupReconnect() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        reconnectAttempt = 0
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         hardwareTest = savedInstanceState?.getBoolean(HARDWARE_TEST) ?: false
+        ringTest = savedInstanceState?.getBoolean("ring_test") ?: false
         ankiSettingsNeeded = savedInstanceState?.getBoolean(ANKI_SETTINGS_NEEDED) ?: false
         mediaSettingsNeeded = savedInstanceState?.getBoolean(MEDIA_SETTINGS_NEEDED) ?: false
         lastKey = savedInstanceState?.getString(LAST_KEY)
-        glasses = G2Connection(this) { glassesState = it }
+        glasses = G2Connection(this, { glassesBattery = it }) { glassesState = it }
+        ringBatteryReader = R1BatteryReader(this) { ringBattery = it }
         reviewMedia = ReviewMedia(applicationContext)
         reviewSource = AnkiReview(contentResolver, AnkiDroidAccess.root)
+        configuration = ReviewConfiguration(this)
+        val initialLanguage = configuration.language
         lastKey?.let(glasses::showKey)
         enableEdgeToEdge()
         speech = TextToSpeech(this) { result ->
@@ -122,7 +207,25 @@ class MainActivity : ComponentActivity() {
             AnkiGlassesTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
                     val contentModifier = Modifier.padding(innerPadding)
-                    if (hardwareTest) {
+                    if (ringTest) {
+                        BackHandler(onBack = ::leaveRingTest)
+                        RingTestScreen(
+                            events = ringEvents,
+                            onClear = { ringEvents = emptyList() },
+                            onBack = ::leaveRingTest,
+                            modifier = contentModifier
+                        ) {
+                            GlassesControls(glassesState, ::findGlasses, { device ->
+                                ringEvents = emptyList()
+                                glasses.connect(device, review = true) { event ->
+                                    val time = android.text.format.DateFormat.getTimeFormat(this)
+                                        .format(java.util.Date())
+                                    ringEvents = (listOf(time to event) + ringEvents).take(100)
+                                }
+                                glasses.showReview(LensPage.ready(getString(R.string.ring_test)))
+                            }, glasses::close)
+                        }
+                    } else if (hardwareTest) {
                         BackHandler(onBack = ::leaveHardwareTest)
                         KeyboardScreen(
                             lastKey = lastKey,
@@ -136,7 +239,14 @@ class MainActivity : ComponentActivity() {
                         )
                     } else {
                         ReviewPrototype(
+                            onRingTest = {
+                                cancelStartupReconnect()
+                                glasses.close()
+                                ringEvents = emptyList()
+                                ringTest = true
+                            },
                             onHardwareTest = {
+                                cancelStartupReconnect()
                                 glasses.close()
                                 hardwareTest = true
                             },
@@ -149,9 +259,43 @@ class MainActivity : ComponentActivity() {
                             mediaSettingsNeeded = mediaSettingsNeeded,
                             onRequestAnkiMedia = ::handleMediaAction,
                             glassesPanel = {
-                                GlassesControls(glassesState, ::findGlasses, { glasses.connect(it, review = true) }, glasses::close)
+                                if (reconnectAttempt > 0) {
+                                    Text(stringResource(R.string.g2_reconnecting, reconnectAttempt))
+                                } else {
+                                    GlassesControls(glassesState, ::findGlasses, { device ->
+                                        glasses.connect(device, review = true, onInput = ::dispatchReviewInput)
+                                    }, glasses::close)
+                                }
                             },
                             onLensPage = glasses::showReview,
+                            onDeckListShown = ::refreshAnkiStatus,
+                            setControllerSignalHandler = { onControllerSignal = it },
+                            setInputCapture = { captureControllerInput = it },
+                            onBrightness = glasses::brightness,
+                            onSync = {
+                                try {
+                                    val sent = openExternal(
+                                        Intent("com.ichi2.anki.DO_SYNC").setPackage(AnkiDroidAccess.PACKAGE)
+                                    )
+                                    if (sent) {
+                                        // AnkiDroid briefly takes focus while the lens notice is still visible.
+                                        syncHandoff?.cancel()
+                                        syncHandoff = lifecycleScope.launch {
+                                            delay(2_500)
+                                            syncHandoff = null
+                                            if (stopped) glasses.close()
+                                        }
+                                    }
+                                    sent
+                                } catch (error: SecurityException) {
+                                    android.util.Log.w("AnkiGlasses", "AnkiDroid refused the sync request", error)
+                                    false
+                                }
+                            },
+                            configuration = configuration,
+                            glassesBattery = glassesBattery,
+                            ringBattery = ringBattery,
+                            onConfigurationClosed = { if (configuration.language != initialLanguage) recreate() },
                             modifier = contentModifier
                         )
                     }
@@ -180,6 +324,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        stopped = false
+        tryStartupReconnect()
+        if (ringBatteryJob == null) {
+            ringBatteryJob = lifecycleScope.launch {
+                while (true) {
+                    if (hasBluetoothPermissions()) ringBatteryReader.read()
+                    delay(60_000)
+                }
+            }
+        }
         mediaGranted = checkSelfPermission(AnkiDroidAccess.MEDIA_PERMISSION) == PackageManager.PERMISSION_GRANTED
         if (mediaGranted) mediaSettingsNeeded = false
         refreshAnkiStatus()
@@ -221,16 +375,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun openExternal(intent: Intent) {
+    private fun openExternal(intent: Intent): Boolean =
         try {
             startActivity(intent)
-        } catch (_: ActivityNotFoundException) {
+            true
+        } catch (error: ActivityNotFoundException) {
+            android.util.Log.w("AnkiGlasses", "No activity for ${intent.action}", error)
             Toast.makeText(this, R.string.review_anki_cannot_open, Toast.LENGTH_SHORT).show()
+            false
         }
-    }
 
     @SuppressLint("RestrictedApi") // Keep ComponentActivity's normal dispatch for unhandled keys.
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val key = event.deviceId to event.keyCode
+        if (event.action == KeyEvent.ACTION_UP && handledControllerKeys.remove(key)) return true
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (event.repeatCount > 0 && key in handledControllerKeys) return true
+            if (event.repeatCount == 0 && !hardwareTest &&
+                ControllerSignal.fromKey(event)?.let(::dispatchControllerSignal) == true) {
+                handledControllerKeys.add(key)
+                return true
+            }
+        }
         if (hardwareTest && event.action == KeyEvent.ACTION_DOWN &&
             event.isFromSource(InputDevice.SOURCE_KEYBOARD) &&
             event.device?.isVirtual == false &&
@@ -251,6 +417,12 @@ class MainActivity : ComponentActivity() {
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val signals = controllerAxes.signals(event)
+        if (!hardwareTest && signals.any(::dispatchControllerSignal)) return true
+        return super.dispatchGenericMotionEvent(event)
     }
 
     private fun initializeSpeech(result: Int) {
@@ -287,6 +459,7 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(LAST_KEY, lastKey)
         outState.putBoolean(HARDWARE_TEST, hardwareTest)
+        outState.putBoolean("ring_test", ringTest)
         outState.putBoolean(ANKI_SETTINGS_NEEDED, ankiSettingsNeeded)
         outState.putBoolean(MEDIA_SETTINGS_NEEDED, mediaSettingsNeeded)
         super.onSaveInstanceState(outState)
@@ -303,18 +476,84 @@ class MainActivity : ComponentActivity() {
         hardwareTest = false
     }
 
+    private fun leaveRingTest() {
+        glasses.showReview(null)
+        glasses.close()
+        ringEvents = emptyList()
+        ringTest = false
+    }
+
     override fun onPause() {
+        handledControllerKeys.clear()
         reviewMedia.stop()
         stopSpeech()
         super.onPause()
     }
 
+    @Composable
+    private fun RingTestScreen(
+        events: List<Pair<String, G2Protocol.InputEvent>>,
+        onClear: () -> Unit,
+        onBack: () -> Unit,
+        modifier: Modifier,
+        connection: @Composable () -> Unit
+    ) {
+        val view = androidx.compose.ui.platform.LocalView.current
+        DisposableEffect(view) {
+            val previous = view.keepScreenOn
+            view.keepScreenOn = true
+            onDispose { view.keepScreenOn = previous }
+        }
+        Column(
+            modifier.fillMaxSize().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(stringResource(R.string.ring_test), style = MaterialTheme.typography.headlineSmall)
+            Text(stringResource(R.string.ring_test_hint))
+            connection()
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onClear, enabled = events.isNotEmpty()) { Text(stringResource(R.string.ring_test_clear)) }
+                TextButton(onClick = onBack) { Text(stringResource(R.string.review_back_to_setup)) }
+            }
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.weight(1f)) {
+                if (events.isEmpty()) item { Text(stringResource(R.string.ring_test_waiting)) }
+                items(events.size) { index ->
+                    val (time, event) = events[index]
+                    val gesture = when (event.type) {
+                        0 -> "CLICK"
+                        1 -> "SCROLL_TOP"
+                        2 -> "SCROLL_BOTTOM"
+                        3 -> "DOUBLE_CLICK"
+                        9 -> "LONG_PRESS"
+                        10 -> "LONG_PRESS_RELEASE"
+                        else -> "EVENT"
+                    }
+                    val source = when (event.source) {
+                        2 -> "R1 (2)"
+                        1 -> "G2 R (1)"
+                        3 -> "G2 L (3)"
+                        else -> stringResource(R.string.ring_test_unknown)
+                    }
+                    Text("$time  $gesture (${event.type})\n$source · ${event.channel}", Modifier.padding(vertical = 5.dp))
+                }
+            }
+        }
+    }
+
     override fun onStop() {
-        glasses.close()
+        stopped = true
+        ringBatteryJob?.cancel()
+        ringBatteryJob = null
+        ringBatteryReader.close()
+        ringBattery = null
+        cancelStartupReconnect()
+        if (syncHandoff == null) glasses.close()
         super.onStop()
     }
 
     override fun onDestroy() {
+        syncHandoff?.cancel()
+        glasses.close()
         speech.shutdown()
         super.onDestroy()
     }
