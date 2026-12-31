@@ -11,7 +11,9 @@ internal object G2Protocol {
         val payload: ByteArray,
         val flag: Int = 0x20,
         val timeoutMs: Long = 4_000,
-        val optionalReply: Boolean = false
+        val optionalReply: Boolean = false,
+        val bestEffortWrite: Boolean = false,
+        val brightnessRead: Boolean = false
     )
 
     fun startup(epochSeconds: Long, listName: String, initialLabel: String = "AnkiGlasses"): List<Request> {
@@ -37,7 +39,14 @@ internal object G2Protocol {
             0x08, 0x02, 0x10, 0x9c.toByte(), 0x01, 0x22, 0x0a, 0x1a,
             0x08, 0x12, 0x06, 0x12, 0x04, 0x08, 0x00, 0x10, 0x00
         ))
-        val create = display(0, 100, 3) {
+        return listOf(
+            query(12), setting(14, 2), clock(15), query(16), query(17),
+            setting(18, 1), clock(19), launch, createPage(100, listName, initialLabel)
+        )
+    }
+
+    fun createPage(token: Int, listName: String, initialLabel: String) =
+        display(0, token, 3) {
             uint(1, 1)
             message(2) {
                 uint(3, 576); uint(4, 288); uint(9, 1); text(10, listName)
@@ -46,11 +55,6 @@ internal object G2Protocol {
             }
             uint(5, 10_000)
         }.copy(optionalReply = true)
-        return listOf(
-            query(12), setting(14, 2), clock(15), query(16), query(17),
-            setting(18, 1), clock(19), launch, create
-        )
-    }
 
     fun rebuild(token: Int, name: String, content: String) = display(7, token, 7) {
         uint(1, 1)
@@ -66,12 +70,21 @@ internal object G2Protocol {
 
     fun heartbeat(token: Int) = display(12, token, 14) {}.copy(optionalReply = true)
 
+    fun linkSync(token: Int): Request {
+        require(token in 0..255)
+        return Request(0x80, token, proto {
+            uint(1, 14)
+            uint(2, token)
+            message(13) {}
+        }, flag = 0, timeoutMs = 1_000, optionalReply = true, bestEffortWrite = true)
+    }
+
     fun brightness(token: Int, level: Int): Request {
         require(level in 1..100)
         return Request(0x09, token, proto {
             uint(1, 1)
             uint(2, token)
-            message(3) { message(1) { uint(1, 0); uint(2, level) } }
+            message(3) { message(1) { uint(1, 2); uint(2, level) } }
         }, timeoutMs = 2_500, optionalReply = true)
     }
 
@@ -79,7 +92,7 @@ internal object G2Protocol {
         uint(1, 2)
         uint(2, token)
         message(4) { uint(1, 1) }
-    }, timeoutMs = 2_500, optionalReply = true)
+    }, timeoutMs = 2_500, optionalReply = true, brightnessRead = true)
 
     fun readBattery(token: Int) = Request(0x09, token, proto {
         uint(1, 2); uint(2, token)
@@ -121,8 +134,14 @@ internal object G2Protocol {
         if (hasSeparateCapture) {
             // Capture gestures on a non-scrolling blank container behind the controls.
             message(3) {
-                uint(3, 32); uint(4, 32)
-                uint(2, LensPage.STATUS_HEIGHT)
+                if (page.textControls) {
+                    // Keep the blank receiver away from the list and leave room for firmware edge bounce.
+                    uint(1, page.cells[1].x)
+                    uint(3, 32); uint(4, 64)
+                } else {
+                    uint(2, LensPage.STATUS_HEIGHT)
+                    uint(3, 32); uint(4, 32)
+                }
                 uint(9, page.cells.size + 1); text(10, "${name}input")
                 uint(11, 1); text(12, " "); uint(13, 1)
             }
@@ -169,13 +188,13 @@ internal object G2Protocol {
     class Replies(private val onInput: ((InputEvent) -> Unit)? = null) {
         private val fragments = mutableMapOf<Int, Array<ByteArray?>>()
 
-        fun accept(frame: ByteArray): Reply? {
+        fun accept(frame: ByteArray, brightnessToken: Int? = null): Reply? {
             if (frame.size < 8 || frame[0].u != 0xaa) return null
             val eventFrame = onInput != null && frame[6].u == DISPLAY &&
                 frame[1].u in listOf(0x12, 0x14, 0x15) && (frame[7].u and 0xde) == 0
             val batteryFrame = frame[6].u == 0x09 && frame[1].u in listOf(0x12, 0x14, 0x15) &&
                 frame[7].u in 0..1
-            val replyFrame = frame[7].u != 1 && frame[1].u in listOf(0x12, 0x21)
+            val replyFrame = (frame[7].u != 1 && frame[1].u in listOf(0x12, 0x21)) || batteryFrame
             if (!eventFrame && !batteryFrame && !replyFrame) return null
             val size = frame[3].u
             val count = frame[4].u
@@ -210,12 +229,15 @@ internal object G2Protocol {
                 if (!replyFrame || frameEnd != frame.size) return null
             }
             val fields = fields(payload) ?: return null
+            if (service == 0x09 && brightnessToken != null && fields.token == brightnessToken) {
+                return Reply(service, brightnessToken, false, brightness = fields.brightness)
+            }
             if (batteryFrame && fields.battery != null) {
                 return Reply(service, fields.token ?: -1, false, battery = fields.battery)
             }
             if (!replyFrame || frameEnd != frame.size) return null
             return Reply(service, fields.token ?: return null, fields.rejected, fields.imageError, fields.rebuildError,
-                fields.brightness.takeIf { service == 0x09 }, fields.battery.takeIf { service == 0x09 })
+                battery = fields.battery.takeIf { service == 0x09 })
         }
 
         private fun inputEvent(payload: ByteArray): InputEvent? {
@@ -305,7 +327,7 @@ internal object G2Protocol {
                             4L -> {
                                 val detail = payload.copyOfRange(index, end)
                                 battery = fields(detail, 12)?.result?.takeIf { it in 0..100 }
-                                if (battery == null) brightness = fields(detail, 2)?.result?.takeIf { it in 0..100 }
+                                brightness = fields(detail, 2)?.result?.takeIf { it in 1..100 }
                             }
                             6L -> imageError = fields(payload.copyOfRange(index, end), 8)?.result
                             8L -> rebuildError = fields(payload.copyOfRange(index, end), 1)?.result

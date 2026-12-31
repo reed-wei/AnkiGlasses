@@ -1,12 +1,13 @@
 package com.example.ankiglasses
 
 import androidx.activity.compose.BackHandler
-import androidx.lifecycle.repeatOnLifecycle
+import androidx.compose.animation.core.animateDpAsState
 import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -55,10 +58,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -72,13 +76,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.text.HtmlCompat
 import com.example.ankiglasses.ui.theme.AnkiGlassesTheme
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
@@ -92,7 +96,7 @@ private val ratingLabels = listOf(
 
 @Composable
 internal fun ReviewPrototype(
-    onHardwareTest: () -> Unit,
+    onExitApp: () -> Unit = {},
     modifier: Modifier = Modifier,
     ankiDecks: AnkiDroidAccess.DeckList = AnkiDroidAccess.DeckList(AnkiDroidAccess.Status.CHECKING),
     reviewSource: ReviewSource? = null,
@@ -106,26 +110,80 @@ internal fun ReviewPrototype(
     onLensPage: (LensPage?) -> Unit = {},
     onDeckListShown: () -> Unit = {},
     onBrightness: (Int?, Int?, (Int?) -> Unit) -> Unit = { _, _, result -> result(null) },
+    reviewUpdatesEnabled: Boolean = true,
+    canDispatchSync: Boolean = true,
     onSync: () -> Boolean = { false },
     configuration: ReviewConfiguration? = null,
     onConfigurationClosed: () -> Unit = {},
     glassesBattery: Int? = null,
+    glassesConnected: Boolean = false,
+    bluetoothGranted: Boolean = false,
     ringBattery: Int? = null,
-    onRingTest: (() -> Unit)? = null,
     setControllerSignalHandler: (((ControllerSignal) -> Boolean)?) -> Unit = {},
+    onPocketModeChanged: (Boolean) -> Unit = {},
     setInputCapture: (((ControllerSignal) -> Unit)?) -> Unit = {}
 ) {
     val context = LocalContext.current
     val config = configuration ?: remember(context) { ReviewConfiguration(context) }
     val layouts = remember(context) { LensControlLayout.load(context.resources) }
     var showConfiguration by remember { mutableStateOf(false) }
+    var showOptions by remember { mutableStateOf(false) }
     var started by rememberSaveable { mutableStateOf(false) }
+    var enteredDecks by rememberSaveable { mutableStateOf(false) }
     var selectedDeckId by rememberSaveable { mutableLongStateOf(-1L) }
     var dim by rememberSaveable { mutableStateOf(DimScreen.OFF) }
     var showGlasses by remember { mutableStateOf(false) }
     var syncNotice by remember { mutableStateOf<Int?>(null) }
+    var deckNotice by remember { mutableStateOf<Int?>(null) }
+    var deckNoticeRevision by remember { mutableIntStateOf(0) }
+    var openingDeckId by remember { mutableStateOf<Long?>(null) }
+    fun announceDeck(message: Int) {
+        deckNotice = message
+        deckNoticeRevision++
+    }
+    LaunchedEffect(deckNoticeRevision) {
+        kotlinx.coroutines.delay(2_000)
+        deckNotice = null
+    }
+    var adjustmentNotice by remember { mutableStateOf<Pair<Int, Int?>?>(null) }
+    var adjustmentRevision by remember { mutableIntStateOf(0) }
+    fun announceAdjustment(label: Int, percent: Int? = null) {
+        adjustmentNotice = label to percent
+        adjustmentRevision++
+    }
+    LaunchedEffect(adjustmentRevision) {
+        if (adjustmentRevision > 0) {
+            kotlinx.coroutines.delay(2_000)
+            adjustmentNotice = null
+        }
+    }
+    var syncQueued by rememberSaveable { mutableStateOf(false) }
+    var queuedNoticeRevision by remember { mutableIntStateOf(0) }
+    var showQueuedNotice by remember { mutableStateOf(false) }
+    LaunchedEffect(queuedNoticeRevision) {
+        if (queuedNoticeRevision > 0) {
+            showQueuedNotice = true
+            kotlinx.coroutines.delay(1_500)
+            showQueuedNotice = false
+        }
+    }
     val readyToReview = ankiDecks.status == AnkiDroidAccess.Status.READY && ankiMediaGranted
+    fun enterDecks() {
+        enteredDecks = true
+        started = true
+    }
+    LaunchedEffect(config.autoOpenDecks, readyToReview, bluetoothGranted, glassesConnected, enteredDecks) {
+        if (config.autoOpenDecks && readyToReview && bluetoothGranted && glassesConnected && !enteredDecks) {
+            enterDecks()
+        }
+    }
     val showingReview = started && readyToReview
+    val pocketMode = showingReview && (dim == DimScreen.DARK || dim == DimScreen.EXIT)
+    val pocketModeChanged = androidx.compose.runtime.rememberUpdatedState(onPocketModeChanged)
+    DisposableEffect(pocketMode) {
+        if (pocketMode) pocketModeChanged.value(true)
+        onDispose { if (pocketMode) pocketModeChanged.value(false) }
+    }
     var syncDeck by remember { mutableStateOf<AnkiDroidAccess.Deck?>(null) }
     var syncSession by remember(reviewSource) { mutableStateOf<Pair<Long, ReviewSession>?>(null) }
     val deck = if (showingReview) {
@@ -170,9 +228,14 @@ internal fun ReviewPrototype(
     }
     fun changeBrightness(level: Int? = null, delta: Int? = null, onFinished: () -> Unit = {}) {
         onBrightness(level, delta) { confirmed ->
-            if (confirmed != null) config.brightness(confirmed)
-            else android.widget.Toast.makeText(context, R.string.config_brightness_failed,
-                android.widget.Toast.LENGTH_SHORT).show()
+            if (confirmed != null) {
+                config.brightness(confirmed)
+                announceAdjustment(R.string.lens_brightness_adjusted, confirmed)
+            } else {
+                announceAdjustment(R.string.lens_brightness_unconfirmed)
+                android.widget.Toast.makeText(context, R.string.config_brightness_failed,
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
             onFinished()
         }
     }
@@ -182,23 +245,17 @@ internal fun ReviewPrototype(
     val scope = rememberCoroutineScope()
     var audioError by remember(session) { mutableStateOf(false) }
     val cardSide = session?.side
-    val disclosure = cardSide?.frontDisclosure
     var frontExpanded by remember(session?.card, session?.flipped) { mutableStateOf(false) }
-    val frontLabel = disclosure?.let {
-        if (frontExpanded) stringResource(R.string.review_hide_front) else it.label
-    }
-    val side = if (frontExpanded) disclosure?.expanded ?: cardSide else cardSide
+    val side = cardSide
     var mediaRevision by remember { mutableLongStateOf(0L) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     var liveCounts by remember(session) { mutableStateOf(deck?.counts) }
     val reviewBusy = session?.busy == true
-    LaunchedEffect(session, reviewBusy, session?.countsRevision, lifecycle) {
-        if (session != null && !reviewBusy) {
-            lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
-                while (true) {
-                    liveCounts = session.readDeckCounts()
-                    kotlinx.coroutines.delay(15_000)
-                }
+    LaunchedEffect(session, reviewBusy, session?.countsRevision, reviewUpdatesEnabled) {
+        if (session != null && !reviewBusy && reviewUpdatesEnabled) {
+            while (true) {
+                liveCounts = session.readDeckCounts()
+                kotlinx.coroutines.delay(15_000)
             }
         }
     }
@@ -218,12 +275,7 @@ internal fun ReviewPrototype(
         }
     }
     val cardPreview = remember(cardSide) { cardSide?.let(LensCardPreview::classify) }
-    val imageNames = remember(side, cardPreview) {
-        val phoneImages = side?.let { org.jsoup.Jsoup.parse(it.html).select("img[src]").mapNotNull { image ->
-            localCardImageName(image.attr("src"))
-        } }.orEmpty()
-        (phoneImages + (cardPreview as? LensCardPreview.Rich)?.images.orEmpty()).distinct().take(6)
-    }
+    val imageNames = (cardPreview as? LensCardPreview.Rich)?.images.orEmpty().distinct().take(6)
     var cardImages by remember(side, mediaRevision, ankiMediaGranted) {
         mutableStateOf<Map<String, android.graphics.Bitmap>?>(if (imageNames.isEmpty()) emptyMap() else null)
     }
@@ -242,7 +294,7 @@ internal fun ReviewPrototype(
         }
     }
     var scrollOffset by remember(session?.card, cardSide, mediaRevision) { mutableIntStateOf(0) }
-    val buttonSize = config.size
+    val buttonSize = LensButtonSize.SMALL
     val bodyWidth = LensPage.textWidth(buttonSize)
     val countLabels = listOf(stringResource(R.string.deck_count_new),
         stringResource(R.string.deck_count_learn), stringResource(R.string.deck_count_due))
@@ -306,13 +358,18 @@ internal fun ReviewPrototype(
     val time = if (statusSample.first == 0L) "" else remember(statusSample.first, context) {
         android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(statusSample.first))
     }
-    val syncText = syncNotice?.let { stringResource(it) }
+    val noticeText = (syncNotice ?: R.string.review_sync_queued.takeIf { showQueuedNotice })
+        ?.let { stringResource(it) }
+        ?: adjustmentNotice?.let { (label, percent) ->
+            if (percent == null) stringResource(label) else stringResource(label, percent)
+        }
+        ?: deckNotice?.let { stringResource(it) }
     val phoneBattery = statusSample.second?.toString() ?: "--"
     val lensBattery = glassesBattery?.toString() ?: "--"
     val ringLevel = ringBattery?.toString() ?: "--"
     val batteryText = stringResource(R.string.lens_status_battery, phoneBattery, lensBattery, ringLevel)
     val compactBattery = "$phoneBattery/$lensBattery/$ringLevel"
-    val statusText = syncText ?: if (deck == null) "$time\n$batteryText" else {
+    val statusText = noticeText ?: if (deck == null) "$time\n$batteryText" else {
         val compactTime = remember(statusSample.first) {
             if (statusSample.first == 0L) "" else java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT)
                 .format(java.util.Date(statusSample.first))
@@ -338,22 +395,14 @@ internal fun ReviewPrototype(
     val layout = remember(visibleText, cardTiles, focusSlot, controlLayout, buttonSize, labels,
         deckHeaders, deckRows) {
         LensPage.create(controlLayout, buttonSize, visibleText, "", picture, focusSlot, labels,
-            pictureBottom = cardTiles?.second).let { page ->
+            pictureBottom = cardTiles?.second, includeControlPreview = false).let { page ->
             if (deckRows == null) page else page.withDeckTable(deckHeaders, deckRows)
+        }.let { page ->
+            page.withTextControls(controlLayout, labels)
         }
     }
-    val focusedCell = layout.previewCells.getOrNull(layout.focusedPreviewIndex)
-    val tiles = layout.buttonTileBounds().mapValues { (slot, bounds) ->
-        androidx.compose.runtime.key(slot) {
-            val buttons = layout.buttonsIn(bounds)
-            val active = focusedCell?.takeIf { it in buttons }
-            remember(bounds, buttons, active, buttonSize) {
-                LensImage.buttonTile(bounds, buttons, active, buttonSize)
-            }
-        }
-    }
-    val reviewPage = remember(layout, tiles, statusText) {
-        layout.copy(buttonTiles = tiles).withStatus(statusText)
+    val reviewPage = remember(layout, statusText) {
+        layout.withStatus(statusText)
     }
     val zoomLabels = ZoomAction.entries.map { stringResource(it.label) }
     val zoomPage = zoom?.let { snapshot ->
@@ -376,21 +425,44 @@ internal fun ReviewPrototype(
         zoom = LensZoom.open(LensPage.cardWidth(buttonSize), if (textPositions == 0) emptyList() else bodyLines,
             pictures, firstLine, (position - textPositions).takeIf { selectedPicture != null })
     }
-    if (showConfiguration) {
-        LaunchedEffect(Unit) { onBrightness(null, null) { it?.let(config::brightness) } }
-        ConfigurationDialog(config, layouts, { level, finished -> changeBrightness(level = level, onFinished = finished) },
-            setInputCapture = setInputCapture) {
-            showConfiguration = false
-            onConfigurationClosed()
-        }
-    }
     val readyLabel = stringResource(R.string.review_lens_ready)
     val setupPage = remember(readyLabel) { LensPage.ready(readyLabel) }
     LaunchedEffect(showingReview, setupPage, page, rendering) {
         if (!showingReview) onLensPage(setupPage) else if (!rendering || zoomPage != null) onLensPage(page)
     }
     DisposableEffect(Unit) { onDispose { onLensPage(null) } }
-    LaunchedEffect(session) { session?.load() }
+    LaunchedEffect(session) { session?.loadIfNeeded() }
+    LaunchedEffect(session, session?.queueExhausted, reviewBusy, syncNotice == null) {
+        if (session?.queueExhausted == true && !reviewBusy && syncNotice == null) {
+            selectedDeckId = -1L
+            announceDeck(R.string.review_deck_empty)
+        }
+    }
+    fun openDeck(deckToOpen: AnkiDroidAccess.Deck) {
+        if (openingDeckId != null || syncNotice != null) return
+        if (reviewSource == null) {
+            selectedDeckId = deckToOpen.id
+            return
+        }
+        openingDeckId = deckToOpen.id
+        scope.launch {
+            try {
+                val candidate = ReviewSession(reviewSource, deckToOpen.id)
+                candidate.load()
+                if (!started || selectedDeckId != -1L) return@launch
+                if (candidate.card != null) {
+                    deckNotice = null
+                    syncSession = deckToOpen.id to candidate
+                    selectedDeckId = deckToOpen.id
+                } else {
+                    announceDeck(candidate.message ?: R.string.review_deck_empty)
+                    onDeckListShown()
+                }
+            } finally {
+                openingDeckId = null
+            }
+        }
+    }
     val playingCard = session?.card
     val clips = if (playingAnswer) playingCard?.answerAudio.orEmpty() else playingCard?.questionAudio.orEmpty()
     val replayClips = if (playingAnswer && playingCard?.replayQuestion == true) playingCard.questionAudio + clips else clips
@@ -411,18 +483,34 @@ internal fun ReviewPrototype(
         zoom = if (action == ZoomAction.BACK) null else snapshot.apply(action)
     }
 
+    fun adjustMediaVolume(raise: Boolean) {
+        val audio = context.getSystemService(android.media.AudioManager::class.java)
+        val stream = android.media.AudioManager.STREAM_MUSIC
+        if (audio == null) {
+            announceAdjustment(R.string.lens_volume_unavailable)
+            return
+        }
+        try {
+            audio.adjustStreamVolume(stream, if (raise) android.media.AudioManager.ADJUST_RAISE
+                else android.media.AudioManager.ADJUST_LOWER, android.media.AudioManager.FLAG_SHOW_UI)
+            val max = audio.getStreamMaxVolume(stream)
+            if (max > 0) {
+                announceAdjustment(R.string.lens_volume_adjusted,
+                    (100.0 * audio.getStreamVolume(stream) / max).roundToInt())
+            } else announceAdjustment(R.string.lens_volume_unavailable)
+        } catch (error: SecurityException) {
+            android.util.Log.w("AnkiGlasses", "Could not adjust media volume", error)
+            announceAdjustment(R.string.lens_volume_unavailable)
+        }
+    }
+
     fun executeControl(focused: LensControl) {
-        if (session?.busy == true || syncNotice != null) return
+        if (session?.busy == true || openingDeckId != null || syncNotice != null) return
         if (!controls.allows(focused) || (deck != null && session == null)) return
         when (focused) {
             LensControl.BRIGHTNESS_UP -> changeBrightness(delta = 10)
             LensControl.BRIGHTNESS_DOWN -> changeBrightness(delta = -10)
-            LensControl.VOLUME_UP, LensControl.VOLUME_DOWN -> {
-                val audio = context.getSystemService(android.media.AudioManager::class.java)
-                audio?.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC,
-                    if (focused == LensControl.VOLUME_UP) android.media.AudioManager.ADJUST_RAISE
-                    else android.media.AudioManager.ADJUST_LOWER, android.media.AudioManager.FLAG_SHOW_UI)
-            }
+            LensControl.VOLUME_UP, LensControl.VOLUME_DOWN -> adjustMediaVolume(focused == LensControl.VOLUME_UP)
             LensControl.UP, LensControl.DOWN -> {
                 val direction = if (focused == LensControl.UP) -1 else 1
                 if (deck == null) {
@@ -431,49 +519,58 @@ internal fun ReviewPrototype(
                     }
                 } else scrollCard(direction)
             }
-            LensControl.SELECT -> ankiDecks.decks.getOrNull(highlightedDeck)?.let { selectedDeckId = it.id }
+            LensControl.SELECT -> ankiDecks.decks.getOrNull(highlightedDeck)?.let(::openDeck)
             LensControl.DECKS -> selectedDeckId = -1L
+            LensControl.EXIT -> onExitApp()
             LensControl.REPLAY -> replayAudio()
             LensControl.FLIP -> session?.flip()
             LensControl.AGAIN, LensControl.HARD, LensControl.GOOD, LensControl.EASY -> {
                 if (playingAnswer) rateCard(ReviewRating.entries[focused.ordinal - LensControl.AGAIN.ordinal])
             }
-            LensControl.SYNC -> if (syncNotice == null) {
-                val requestedDeck = selectedDeckId
-                syncNotice = R.string.review_sync_requesting
-                scope.launch {
-                    try {
-                        kotlinx.coroutines.delay(350)
-                        val sent = onSync()
-                        syncNotice = if (sent) R.string.review_sync_requested else R.string.review_sync_request_failed
-                        kotlinx.coroutines.delay(1_000)
-                        if (sent && selectedDeckId == requestedDeck && started) {
-                            if (session == null) {
-                                onDeckListShown()
-                            } else {
-                                reviewMedia?.stop()
-                                session.refreshAfterSync { target ->
-                                    syncDeck = target
-                                    syncSession = target.id to session
-                                    selectedDeckId = target.id
-                                }
-                                liveCounts = session.readDeckCounts()
-                                scrollOffset = 0
-                                if (session.message != null) {
-                                    syncNotice = R.string.review_sync_refresh_failed
-                                    kotlinx.coroutines.delay(1_000)
-                                }
-                            }
-                        }
-                    } finally {
-                        syncNotice = null
-                    }
-                }
+            LensControl.SYNC -> {
+                syncQueued = true
+                if (!canDispatchSync) queuedNoticeRevision++
             }
             LensControl.ZOOM -> enterZoom()
             LensControl.UNDO -> session?.let { current ->
                 reviewMedia?.stop()
                 scope.launch { current.undo() }
+            }
+        }
+    }
+    val canDispatchNow = androidx.compose.runtime.rememberUpdatedState(canDispatchSync)
+    LaunchedEffect(syncQueued, canDispatchSync, showingReview, reviewBusy, syncNotice == null) {
+        if (!syncQueued || !canDispatchSync || !showingReview || reviewBusy || syncNotice != null) return@LaunchedEffect
+        val requestedDeck = selectedDeckId
+        syncNotice = R.string.review_sync_requesting
+        scope.launch {
+            try {
+                kotlinx.coroutines.delay(350)
+                if (!canDispatchNow.value) return@launch
+                syncQueued = false
+                val sent = onSync()
+                syncNotice = if (sent) R.string.review_sync_requested else R.string.review_sync_request_failed
+                kotlinx.coroutines.delay(1_000)
+                if (sent && selectedDeckId == requestedDeck && started) {
+                    if (session == null) {
+                        onDeckListShown()
+                    } else {
+                        reviewMedia?.stop()
+                        session.refreshAfterSync { target ->
+                            syncDeck = target
+                            syncSession = target.id to session
+                            selectedDeckId = target.id
+                        }
+                        liveCounts = session.readDeckCounts()
+                        scrollOffset = 0
+                        if (session.message != null) {
+                            syncNotice = R.string.review_sync_refresh_failed
+                            kotlinx.coroutines.delay(1_000)
+                        }
+                    }
+                }
+            } finally {
+                syncNotice = null
             }
         }
     }
@@ -489,7 +586,8 @@ internal fun ReviewPrototype(
             else -> ControllerPage.QUESTION
         }
         val action = config.controllerBindings(inputPage)[signal]
-        if (action == null || !showingReview || showConfiguration || showGlasses || dim != DimScreen.OFF) {
+        if (action == null || !showingReview || showOptions || showConfiguration || showGlasses ||
+            dim == DimScreen.CONFIRM) {
             false
         } else {
             if (session?.busy != true && syncNotice == null) {
@@ -524,11 +622,11 @@ internal fun ReviewPrototype(
         if (playingCard?.autoplay == true && clips.isNotEmpty()) reviewMedia?.play(clips) { audioError = true }
     }
 
-    BackHandler(enabled = showingReview) {
-        if (session?.busy == true || (session != null && syncNotice != null)) return@BackHandler
+    BackHandler(enabled = showingReview && !showConfiguration) {
+        if (openingDeckId != null || session?.busy == true || (session != null && syncNotice != null)) return@BackHandler
         when (dim) {
             DimScreen.CONFIRM -> dim = DimScreen.OFF
-            DimScreen.DARK -> dim = DimScreen.EXIT
+            DimScreen.DARK -> Unit
             DimScreen.EXIT -> dim = DimScreen.DARK
             DimScreen.OFF -> when {
                 zoom != null -> zoom = null
@@ -538,12 +636,22 @@ internal fun ReviewPrototype(
         }
     }
 
+    if (showConfiguration) {
+        fun closeConfiguration() {
+            showConfiguration = false
+            onConfigurationClosed()
+        }
+        BackHandler(onBack = ::closeConfiguration)
+        LaunchedEffect(Unit) { onBrightness(null, null) { it?.let(config::brightness) } }
+        ConfigurationPage(config, layouts,
+            onBrightness = { level, finished -> changeBrightness(level = level, onFinished = finished) },
+            modifier = modifier, setInputCapture = setInputCapture, onClose = ::closeConfiguration)
+        return
+    }
+
     if (!showingReview) {
         SetupScreen(
-            onContinue = { started = true },
-            onConfiguration = { showConfiguration = true },
-            onHardwareTest = onHardwareTest,
-            onRingTest = onRingTest,
+            onContinue = ::enterDecks,
             ankiStatus = ankiDecks.status,
             ankiSettingsNeeded = ankiSettingsNeeded,
             onAnkiAction = onAnkiAction,
@@ -556,7 +664,7 @@ internal fun ReviewPrototype(
         return
     }
 
-    if (dim == DimScreen.DARK || dim == DimScreen.EXIT) {
+    if (pocketMode) {
         DimModeScreen(
             showExit = dim == DimScreen.EXIT,
             onShowExit = { dim = DimScreen.EXIT },
@@ -566,24 +674,35 @@ internal fun ReviewPrototype(
         return
     }
 
-    Column(
-        modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ReviewOptionsPanel(
+        open = showOptions,
+        onClose = { showOptions = false },
+        onSettings = {
+            showOptions = false
+            showConfiguration = true
+        },
+        modifier = modifier
     ) {
+      BoxWithConstraints(Modifier.fillMaxSize()) {
+        val availableHeight = maxHeight
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                deck?.name ?: stringResource(R.string.app_name),
-                Modifier.weight(1f),
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-            )
-            TextButton(onClick = { showGlasses = true }) { Text(stringResource(R.string.review_glasses)) }
-            TextButton(onClick = { showConfiguration = true }) { Text(stringResource(R.string.review_configuration_short)) }
+            TextButton(onClick = { showOptions = true }, modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 4.dp)) {
+                Text(stringResource(R.string.app_name), maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            }
+            TextButton(onClick = { showGlasses = true }) {
+                Text(
+                    stringResource(if (glassesConnected) R.string.review_glasses_on else R.string.review_glasses_off),
+                    color = if (glassesConnected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             OutlinedButton(onClick = { dim = DimScreen.CONFIRM }) {
                 Text(stringResource(R.string.review_dim))
             }
@@ -597,14 +716,7 @@ internal fun ReviewPrototype(
         }
 
         if (zoomPage != null) {
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                ZoomAction.entries.forEachIndexed { index, action ->
-                    OutlinedButton(onClick = {
-                        zoomFocus = index
-                        activateFocused()
-                    }, modifier = Modifier.fillMaxWidth()) { Text(zoomLabels[index]) }
-                }
-            }
+            Spacer(Modifier.weight(1f))
         } else if (deck == null) {
             Text(stringResource(R.string.review_choose_deck), style = MaterialTheme.typography.headlineSmall)
             if (ankiDecks.decks.isEmpty()) Text(stringResource(R.string.review_no_decks))
@@ -616,7 +728,8 @@ internal fun ReviewPrototype(
                         if (index == highlightedDeck) requester.bringIntoView()
                     }
                     Surface(
-                        onClick = { deckIndex = index; selectedDeckId = item.id },
+                        onClick = { deckIndex = index; openDeck(item) },
+                        enabled = openingDeckId == null && syncNotice == null,
                         modifier = Modifier.fillMaxWidth().bringIntoViewRequester(requester),
                         shape = RoundedCornerShape(16.dp),
                         color = if (highlightedDeck == index) MaterialTheme.colorScheme.secondaryContainer
@@ -632,23 +745,32 @@ internal fun ReviewPrototype(
                 shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow
             ) {
-                val cardScroll = androidx.compose.runtime.key(playingCard, playingAnswer) { rememberScrollState() }
                 Column(
-                    modifier = Modifier.fillMaxSize().verticalScroll(cardScroll).testTag("reviewCardBody").padding(12.dp),
+                    modifier = Modifier.fillMaxSize().testTag("reviewCardBody").padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     if (session != null && side != null) {
                         Text(stringResource(if (session.flipped) R.string.review_answer_side else R.string.review_question_side),
                             style = MaterialTheme.typography.labelLarge)
-                        CardMarkup(side, cardImages.orEmpty(), Modifier.fillMaxWidth())
-                        if (imageNames.isNotEmpty() && cardImages != null && cardImages.orEmpty().size < imageNames.size) {
-                            Text(stringResource(R.string.review_card_images_missing), style = MaterialTheme.typography.bodySmall)
+                        val dark = androidx.compose.foundation.isSystemInDarkTheme()
+                        val playLabel = stringResource(R.string.review_audio_replay)
+                        val hideLabel = stringResource(R.string.review_hide_front)
+                        val css = playingCard?.css.orEmpty()
+                        val ordinal = playingCard?.key?.ordinal ?: 0
+                        val document = remember(side, css, ordinal, dark, frontExpanded, playLabel, hideLabel) {
+                            phoneCardDocument(side.originalHtml, css, ordinal, dark, frontExpanded, playLabel, hideLabel)
                         }
-                        if (frontLabel != null) {
-                            OutlinedButton(onClick = { frontExpanded = !frontExpanded }, enabled = !session.busy) {
-                                Text(frontLabel)
-                            }
+                        androidx.compose.runtime.key(playingCard, playingAnswer) {
+                            PhoneCard(document, reviewMedia.takeIf { ankiMediaGranted },
+                                Modifier.fillMaxWidth().weight(1f),
+                                onPlay = { name ->
+                                    if (!session.busy && reviewMedia != null && ankiMediaGranted) {
+                                        audioError = false
+                                        scope.launch { reviewMedia.play(listOf(name)) { audioError = true } }
+                                    }
+                                },
+                                onDisclosure = { if (!session.busy) frontExpanded = !frontExpanded })
                         }
                         if (audioError) Text(stringResource(R.string.review_audio_failed), color = MaterialTheme.colorScheme.error)
                     } else if (session?.message == null) {
@@ -657,65 +779,45 @@ internal fun ReviewPrototype(
                     session?.message?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
                 }
             }
-            if (session != null) {
-                if (session.needsReload || (session.card == null && session.message != null)) {
+            if (session != null && (session.needsReload || (session.card == null && session.message != null))) {
                     Button(onClick = { scope.launch { session.load() } }, enabled = !session.busy && syncNotice == null) {
                         Text(stringResource(R.string.review_retry_cards))
                     }
-                } else if (side != null) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { scrollCard(-1) }, enabled = canScrollUp && !session.busy,
-                            modifier = Modifier.weight(1f)) { Text(stringResource(R.string.review_scroll_up)) }
-                        OutlinedButton(onClick = { scrollCard(1) }, enabled = canScrollDown && !session.busy,
-                            modifier = Modifier.weight(1f)) { Text(stringResource(R.string.review_scroll_down)) }
-                    }
-                    if (!session.flipped) {
-                        Button(onClick = session::flip, enabled = !session.busy && syncNotice == null,
-                            modifier = Modifier.fillMaxWidth()) {
-                            Text(stringResource(R.string.review_flip))
-                        }
-                    } else {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            ReviewRating.entries.forEach { rating ->
-                                Button(
-                                    onClick = { rateCard(rating) },
-                                    enabled = !session.busy && syncNotice == null,
-                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) { Text(ratings[rating.ordinal], textAlign = TextAlign.Center) }
-                            }
-                        }
-                    }
-                }
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = ::enterZoom, modifier = Modifier.weight(1f),
-                    enabled = session?.card != null && session.busy == false && !rendering) {
-                    Text(stringResource(R.string.review_zoom))
-                }
-                OutlinedButton(onClick = ::replayAudio, modifier = Modifier.weight(1f),
-                    enabled = reviewMedia != null && replayClips.isNotEmpty() && session?.busy != true) {
-                    Text(stringResource(R.string.review_audio_replay))
-                }
-                OutlinedButton(onClick = { selectedDeckId = -1L }, enabled = session?.busy != true && syncNotice == null,
-                    modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.review_decks))
-                }
             }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            for ((label, action) in listOf(
-                R.string.review_ring_slide_backward to { slide(false) },
-                R.string.review_ring_select to { activateFocused() },
-                R.string.review_ring_slide_forward to { slide(true) }
-            )) {
-                OutlinedButton(onClick = action, modifier = Modifier.weight(1f),
-                    enabled = session?.busy != true, contentPadding = PaddingValues(horizontal = 2.dp)) {
-                    Text(stringResource(label), fontSize = (buttonSize.font * 0.6f).sp, maxLines = 2,
-                        textAlign = TextAlign.Center)
+        val controlsEnabled = session?.busy != true && openingDeckId == null && syncNotice == null
+        val phoneLabels = labels + mapOf(
+            LensControl.FLIP to stringResource(R.string.review_flip),
+            LensControl.REPLAY to stringResource(R.string.review_audio_replay)
+        )
+        PhoneReviewControls(
+            labels = if (zoomPage != null) zoomLabels else controlLayout.visual.map(phoneLabels::getValue),
+            selected = if (zoomPage != null) zoomFocus else focusSlot,
+            availableHeight = availableHeight,
+            enabled = { index ->
+                controlsEnabled && (zoomPage != null || when (controlLayout.visual[index]) {
+                    LensControl.UP -> if (deck == null) ankiDecks.decks.isNotEmpty() else canScrollUp
+                    LensControl.DOWN -> if (deck == null) ankiDecks.decks.isNotEmpty() else canScrollDown
+                    LensControl.SELECT -> ankiDecks.decks.isNotEmpty()
+                    LensControl.REPLAY -> reviewMedia != null && replayClips.isNotEmpty()
+                    LensControl.ZOOM -> session?.card != null && !rendering
+                    LensControl.FLIP, LensControl.AGAIN, LensControl.HARD, LensControl.GOOD, LensControl.EASY ->
+                        session?.card != null && session.needsReload == false
+                    else -> true
+                })
+            },
+            onClick = { index ->
+                if (zoomPage != null) {
+                    zoomFocus = index
+                    activateZoom(ZoomAction.entries[index])
+                } else {
+                    selectSlot(index)
+                    executeControl(controlLayout.visual[index])
                 }
             }
+        )
         }
+      }
     }
 
     if (showGlasses) {
@@ -743,6 +845,43 @@ internal fun ReviewPrototype(
 }
 
 @Composable
+private fun ReviewOptionsPanel(
+    open: Boolean,
+    onClose: () -> Unit,
+    onSettings: () -> Unit,
+    modifier: Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    BackHandler(enabled = open, onBack = onClose)
+    BoxWithConstraints(modifier.fillMaxSize().clipToBounds()) {
+        val width = minOf(240.dp, maxWidth * 0.70f)
+        val offset by animateDpAsState(if (open) width else 0.dp, label = "review options")
+        if (open || offset > 0.dp) {
+            Surface(Modifier.width(width).fillMaxSize().align(AbsoluteAlignment.CenterLeft),
+                color = MaterialTheme.colorScheme.surfaceContainer) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = onSettings, enabled = open, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.review_configuration_short))
+                    }
+                }
+            }
+        }
+        Surface(Modifier.fillMaxSize().absoluteOffset(x = offset)) {
+            Box {
+                Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp), content = content)
+                if (open) {
+                    val closeLabel = stringResource(R.string.review_done)
+                    Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.32f))
+                        .clickable(onClickLabel = closeLabel, onClick = onClose))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ReviewPage(modifier: Modifier, content: @Composable ColumnScope.() -> Unit) {
     BoxWithConstraints(modifier.fillMaxSize()) {
         val pageHeight = maxHeight
@@ -758,9 +897,6 @@ private fun ReviewPage(modifier: Modifier, content: @Composable ColumnScope.() -
 @Composable
 private fun SetupScreen(
     onContinue: () -> Unit,
-    onConfiguration: () -> Unit,
-    onHardwareTest: () -> Unit,
-    onRingTest: (() -> Unit)?,
     ankiStatus: AnkiDroidAccess.Status,
     ankiSettingsNeeded: Boolean,
     onAnkiAction: () -> Unit,
@@ -821,17 +957,6 @@ private fun SetupScreen(
             Text(stringResource(R.string.review_continue))
         }
 
-        TextButton(onClick = onHardwareTest, modifier = Modifier.fillMaxWidth()) {
-            Text(stringResource(R.string.review_hardware_test))
-        }
-        if (onRingTest != null) {
-            TextButton(onClick = onRingTest, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.ring_test))
-            }
-        }
-        TextButton(onClick = onConfiguration, modifier = Modifier.fillMaxWidth()) {
-            Text(stringResource(R.string.review_configuration))
-        }
     }
 }
 
@@ -862,8 +987,10 @@ private fun LensPreview(page: LensPage, label: String, modifier: Modifier = Modi
         }
         val cells = remember(page) { page.previewCells }
         cells.forEachIndexed { index, cell ->
-            val isDeckColumn = page.hasDeckTable && index > page.controlCells.size
-            val isCenter = !isDeckColumn && index == cells.lastIndex
+            val isTextControl = page.isTextControl(index - page.controlCells.size)
+            val isDeckColumn = page.hasDeckTable && index > page.controlCells.size && !isTextControl
+            val isCenter = !page.hasDeckTable && !isTextControl &&
+                (if (page.textControls) index == 1 else index == cells.lastIndex)
             val isStatus = page.cells.size > 1 && index == page.controlCells.size
             Surface(
                 modifier = bounds(cell.x, cell.y, cell.width, cell.height).testTag("lensCell$index"),
@@ -871,7 +998,9 @@ private fun LensPreview(page: LensPage, label: String, modifier: Modifier = Modi
                 shape = RoundedCornerShape(scale * cell.borderRadius),
                 border = if (cell.borderWidth > 0) BorderStroke(scale * cell.borderWidth, line) else null
             ) {
-                Box(Modifier.padding(2.dp), contentAlignment = when {
+                if (isTextControl || (isDeckColumn && index > page.controlCells.size + 1)) {
+                    LensPreviewRows(cell, scale, ink, fitWidth = isTextControl)
+                } else Box(Modifier.padding(2.dp), contentAlignment = when {
                     isDeckColumn -> Alignment.TopStart
                     isCenter || isStatus -> Alignment.TopCenter
                     else -> Alignment.Center
@@ -896,6 +1025,39 @@ private fun LensPreview(page: LensPage, label: String, modifier: Modifier = Modi
                 contentScale = ContentScale.FillBounds,
                 modifier = bounds(x, y, image.preview.width, image.preview.height)
                     .testTag("lensImage${slot.name}"))
+        }
+    }
+}
+
+@Composable
+private fun LensPreviewRows(cell: LensCell, scale: androidx.compose.ui.unit.Dp, ink: Color, fitWidth: Boolean) {
+    val density = LocalDensity.current
+    val measurer = rememberTextMeasurer()
+    val rows = remember(cell.text) { cell.text.lines() }
+    val inset = scale * (cell.padding + cell.borderWidth)
+    val rowHeight = scale * LensPage.TEXT_CONTROL_ROW_HEIGHT
+    BoxWithConstraints(Modifier.fillMaxSize().padding(inset)) {
+        val width = with(density) { maxWidth.roundToPx() }
+        val height = with(density) { (rowHeight - scale * 3).roundToPx() }
+        val usableWidth = width - with(density) { (scale * 2).roundToPx() }
+        val style = remember(rows, scale, density, usableWidth, height, measurer, fitWidth) {
+            (22 downTo 1).asSequence().map { size ->
+                TextStyle(fontSize = with(density) { (scale * size).toSp() })
+            }.firstOrNull { candidate ->
+                rows.all { row ->
+                    val measured = measurer.measure(row, style = candidate, softWrap = false, maxLines = 1)
+                    measured.size.height <= height && (!fitWidth || measured.size.width <= usableWidth)
+                }
+            } ?: TextStyle(fontSize = with(density) { scale.toSp() })
+        }
+        Column {
+            rows.forEach { row ->
+                Box(Modifier.fillMaxWidth().height(rowHeight), contentAlignment = Alignment.CenterStart) {
+                    androidx.compose.foundation.text.BasicText(row, style = style.copy(color = ink),
+                        maxLines = 1, softWrap = false,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                }
+            }
         }
     }
 }
@@ -934,30 +1096,6 @@ private fun SetupItem(@StringRes label: Int, @StringRes status: Int) {
             stringResource(status),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.labelMedium
-        )
-    }
-}
-
-@Composable
-private fun CardMarkup(side: ReviewSide, images: Map<String, android.graphics.Bitmap>, modifier: Modifier) {
-    val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
-    val context = LocalContext.current
-    val maxWidth = with(LocalDensity.current) { 210.dp.roundToPx() }
-    val markup = remember(side, images, maxWidth) {
-        HtmlCompat.fromHtml(side.html, HtmlCompat.FROM_HTML_MODE_COMPACT, { src ->
-            images[localCardImageName(src.orEmpty())]?.let { bitmap ->
-                android.graphics.drawable.BitmapDrawable(context.resources, bitmap).apply {
-                    val width = minOf(bitmap.width, maxWidth)
-                    setBounds(0, 0, width, (bitmap.height * width / bitmap.width).coerceAtLeast(1))
-                }
-            }
-        }, null).trim()
-    }
-    if (markup.isNotEmpty()) {
-        AndroidView(
-            factory = { android.widget.TextView(it).apply { textSize = 22f; gravity = android.view.Gravity.CENTER } },
-            modifier = modifier,
-            update = { it.text = markup; it.setTextColor(textColor) }
         )
     }
 }
@@ -1013,5 +1151,5 @@ private fun SlideToExit(onExit: () -> Unit) {
 @Preview(showBackground = true)
 @Composable
 private fun SetupPreview() {
-    AnkiGlassesTheme { ReviewPrototype(onHardwareTest = {}) }
+    AnkiGlassesTheme { ReviewPrototype() }
 }

@@ -28,10 +28,10 @@ internal object LensTextLayout {
     }
 
     fun fitDeckName(text: String, maxWidth: Int): String =
-        fitLine(text.lines().joinToString(" "), maxWidth, ::deckNameWidth)
+        fitLine(text.lines().joinToString(" "), maxWidth, ::noWrapWidth)
 
     // Leave room for the firmware's per-glyph rounding and wider fallback glyphs.
-    private fun deckNameWidth(text: String): Int = text.codePoints().map { ch ->
+    fun noWrapWidth(text: String): Int = text.codePoints().map { ch ->
         if (ch in 32..126) (ascii[ch - 32] + 15) / 16 else 27
     }.sum()
 

@@ -2,6 +2,7 @@ package com.example.ankiglasses
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -19,9 +21,11 @@ import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -39,6 +43,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -46,6 +51,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
 import com.example.ankiglasses.ui.theme.AnkiGlassesTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,6 +60,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
 import kotlin.coroutines.resume
 import java.util.Locale
 
@@ -78,22 +85,33 @@ class MainActivity : ComponentActivity() {
     private lateinit var speech: TextToSpeech
     private var speechReady = false
     private var utteranceId = 0L
-    private var glassesState by mutableStateOf(G2Connection.State())
-    private var glassesBattery by mutableStateOf<Int?>(null)
+    private val g2Session by lazy { G2Session.get(this) }
+    private val glassesState get() = g2Session.state
+    private val glasses get() = g2Session.connection
+    private var bluetoothPermissionDenied by mutableStateOf(false)
+    private var bluetoothGranted by mutableStateOf(false)
     private var ringBattery by mutableStateOf<Int?>(null)
     private lateinit var ringBatteryReader: R1BatteryReader
     private var ringBatteryJob: Job? = null
     private var reconnectAttempt by mutableStateOf(0)
     private var reconnectJob: Job? = null
+    private var lockedRecoveryJob: Job? = null
+    private var foregroundRecoveryWatcher: Job? = null
+    private var reconnectAfterPermission = false
     private var syncHandoff: Job? = null
+    private var exiting = false
     private var stopped = false
+    private var resumed by mutableStateOf(false)
+    private val keepBackgroundReview get() = !exiting && g2Session.retained && glassesState.ready
+    private val isForeground get() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
     private var startupReconnectStarted = false
-    private lateinit var glasses: G2Connection
     private lateinit var reviewMedia: ReviewMedia
     private lateinit var reviewSource: AnkiReview
     private var hardwareTest by mutableStateOf(false)
     private var ringTest by mutableStateOf(false)
     private var onControllerSignal: ((ControllerSignal) -> Boolean)? = null
+    private var pocketMode = false
+    private var previousSystemBarsBehavior: Int? = null
     private var captureControllerInput: ((ControllerSignal) -> Unit)? = null
     private lateinit var configuration: ReviewConfiguration
     private val controllerAxes = ControllerAxes()
@@ -115,8 +133,13 @@ class MainActivity : ComponentActivity() {
     private val requestBluetooth = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        if (hasBluetoothPermissions()) glasses.discover()
-        else glassesState = G2Connection.State(R.string.g2_permission)
+        bluetoothGranted = hasBluetoothPermissions()
+        bluetoothPermissionDenied = !bluetoothGranted
+        val reconnect = reconnectAfterPermission
+        reconnectAfterPermission = false
+        if (!bluetoothPermissionDenied) {
+            if (reconnect) reconnectLastGlasses() else findGlasses()
+        }
     }
 
     private fun bluetoothPermissions() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -129,67 +152,142 @@ class MainActivity : ComponentActivity() {
         bluetoothPermissions().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
     private fun findGlasses() {
-        if (hasBluetoothPermissions()) glasses.discover()
-        else requestBluetooth.launch(bluetoothPermissions())
+        foregroundRecoveryWatcher?.cancel()
+        if (hasBluetoothPermissions()) {
+            bluetoothPermissionDenied = false
+            glasses.discover()
+        } else {
+            requestBluetooth.launch(bluetoothPermissions())
+        }
+    }
+
+    private fun reconnectLastGlasses() {
+        foregroundRecoveryWatcher?.cancel()
+        if (hasBluetoothPermissions()) {
+            bluetoothPermissionDenied = false
+            startRememberedReconnect(manual = true)
+        } else {
+            reconnectAfterPermission = true
+            requestBluetooth.launch(bluetoothPermissions())
+        }
     }
 
     private fun dispatchReviewInput(event: G2Protocol.InputEvent) {
-        ControllerSignal.fromRing(event)?.let(::dispatchControllerSignal)
+        if (exiting) return
+        val signal = ControllerSignal.fromRing(event) ?: return
+        if (isForeground && !isScreenLocked()) {
+            dispatchControllerSignal(signal)
+        } else if (keepBackgroundReview) {
+            onControllerSignal?.invoke(signal)
+        }
     }
+
+    private fun isScreenLocked() = !getSystemService(PowerManager::class.java).isInteractive ||
+        getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
     private fun dispatchControllerSignal(signal: ControllerSignal): Boolean {
         captureControllerInput?.let { it(signal); return true }
         return onControllerSignal?.invoke(signal) == true
     }
 
-    @SuppressLint("MissingPermission")
-    private fun tryStartupReconnect() {
-        if (startupReconnectStarted || hardwareTest || ringTest) return
+    private fun tryAutomaticReconnect(returningFromBackground: Boolean) {
+        if (hardwareTest || ringTest) return
+        if (startupReconnectStarted && !returningFromBackground) return
         startupReconnectStarted = true
-        if (!hasBluetoothPermissions()) return
+        if (returningFromBackground && glassesState.ready) {
+            val previousDisconnect = g2Session.diagnostics.lastDisconnect
+            foregroundRecoveryWatcher = lifecycleScope.launch {
+                snapshotFlow {
+                    ForegroundG2State(resumed, glassesState.active, glassesState.scanning,
+                        g2Session.diagnostics.lastDisconnect !== previousDisconnect)
+                }.awaitForegroundG2Recovery()
+                startRememberedReconnect()
+            }
+        } else {
+            startRememberedReconnect()
+        }
+    }
+
+    private fun startRememberedReconnect(manual: Boolean = false) {
+        if (exiting || stopped || hardwareTest || ringTest || glassesState.active || glassesState.scanning ||
+            reconnectJob?.isActive == true) return
+        reconnectJob = lifecycleScope.launch { reconnectRemembered(manual) { !stopped } }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun reconnectRemembered(manual: Boolean = false, isAllowed: () -> Boolean): Boolean {
+        if (!hasBluetoothPermissions() || !isAllowed()) return false
         val target = try {
             glasses.reconnectTarget()
         } catch (error: SecurityException) {
-            android.util.Log.w("AnkiGlasses", "Bluetooth access lost before startup reconnect", error)
+            android.util.Log.w("AnkiGlasses", "Bluetooth access lost before automatic reconnect", error)
             null
-        } ?: return
-        reconnectAttempt = 1
-        reconnectJob = lifecycleScope.launch {
-            var attempts = 0
-            try {
-                reconnectTwice {
-                    reconnectAttempt = ++attempts
-                    if (attempts > 1) delay(750)
-                    val ready = withTimeoutOrNull(40_000L) {
-                        suspendCancellableCoroutine<Boolean> { continuation ->
-                            glasses.reconnect(target, ::dispatchReviewInput) {
-                                if (continuation.isActive) continuation.resume(it)
-                            }
+        } ?: run {
+            if (manual) glasses.showReconnectUnavailable()
+            return false
+        }
+        var attempts = 0
+        try {
+            val successful = reconnectTwice { attempt ->
+                if (attempt > 1) delay(750)
+                if (!hasBluetoothPermissions() || !isAllowed()) return@reconnectTwice false
+                reconnectAttempt = attempt
+                attempts++
+                val ready = withTimeoutOrNull(40_000L) {
+                    suspendCancellableCoroutine<Boolean> { continuation ->
+                        glasses.reconnect(target, g2Session::dispatchReviewInput) {
+                            if (continuation.isActive) continuation.resume(it)
                         }
+                        g2Session.retainIfActive()
                     }
-                    if (ready == null) glasses.close()
-                    ready == true
                 }
-            } finally {
-                reconnectAttempt = 0
+                if (ready == null) glasses.close()
+                ready == true
             }
+            g2Session.diagnostics.reconnected(attempts, successful)
+            return successful
+        } finally {
+            reconnectAttempt = 0
         }
     }
 
     private fun cancelStartupReconnect() {
+        foregroundRecoveryWatcher?.cancel()
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectAttempt = 0
     }
 
+    private fun watchForLockedDisconnect() {
+        g2Session.waitingForLockedRecovery = true
+        lockedRecoveryJob = lifecycleScope.launch {
+            try {
+                while (true) {
+                    snapshotFlow { !glassesState.active || !g2Session.retained }.first { it }
+                    if (!reconnectRemembered { g2Session.retained && isScreenLocked() }) break
+                }
+            } finally {
+                if (lockedRecoveryJob == coroutineContext[Job]) g2Session.waitingForLockedRecovery = false
+            }
+        }
+    }
+
+    private fun stopLockedRecovery() {
+        if (lockedRecoveryJob == null) return
+        lockedRecoveryJob?.cancel()
+        lockedRecoveryJob = null
+        g2Session.waitingForLockedRecovery = false
+        if (glassesState.active && !glassesState.ready) glasses.close()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = android.media.AudioManager.STREAM_MUSIC
         hardwareTest = savedInstanceState?.getBoolean(HARDWARE_TEST) ?: false
         ringTest = savedInstanceState?.getBoolean("ring_test") ?: false
         ankiSettingsNeeded = savedInstanceState?.getBoolean(ANKI_SETTINGS_NEEDED) ?: false
         mediaSettingsNeeded = savedInstanceState?.getBoolean(MEDIA_SETTINGS_NEEDED) ?: false
         lastKey = savedInstanceState?.getString(LAST_KEY)
-        glasses = G2Connection(this, { glassesBattery = it }) { glassesState = it }
         ringBatteryReader = R1BatteryReader(this) { ringBattery = it }
         reviewMedia = ReviewMedia(applicationContext)
         reviewSource = AnkiReview(contentResolver, AnkiDroidAccess.root)
@@ -203,7 +301,7 @@ class MainActivity : ComponentActivity() {
                 if (!isDestroyed) initializeSpeech(result)
             }
         }
-        setContent {
+        setReviewContent {
             AnkiGlassesTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
                     val contentModifier = Modifier.padding(innerPadding)
@@ -239,17 +337,7 @@ class MainActivity : ComponentActivity() {
                         )
                     } else {
                         ReviewPrototype(
-                            onRingTest = {
-                                cancelStartupReconnect()
-                                glasses.close()
-                                ringEvents = emptyList()
-                                ringTest = true
-                            },
-                            onHardwareTest = {
-                                cancelStartupReconnect()
-                                glasses.close()
-                                hardwareTest = true
-                            },
+                            onExitApp = ::exitApp,
                             ankiDecks = ankiDecks,
                             reviewSource = reviewSource,
                             reviewMedia = reviewMedia,
@@ -263,16 +351,25 @@ class MainActivity : ComponentActivity() {
                                     Text(stringResource(R.string.g2_reconnecting, reconnectAttempt))
                                 } else {
                                     GlassesControls(glassesState, ::findGlasses, { device ->
-                                        glasses.connect(device, review = true, onInput = ::dispatchReviewInput)
-                                    }, glasses::close)
+                                        glasses.connect(device, review = true, onInput = g2Session::dispatchReviewInput)
+                                        g2Session.retainIfActive()
+                                    }, onDisconnect = {
+                                        foregroundRecoveryWatcher?.cancel()
+                                        glasses.close()
+                                    }, onReconnect = ::reconnectLastGlasses)
                                 }
+                                GlassesDiagnostics()
                             },
                             onLensPage = glasses::showReview,
                             onDeckListShown = ::refreshAnkiStatus,
                             setControllerSignalHandler = { onControllerSignal = it },
+                            onPocketModeChanged = ::setPocketMode,
                             setInputCapture = { captureControllerInput = it },
                             onBrightness = glasses::brightness,
-                            onSync = {
+                            reviewUpdatesEnabled = resumed || keepBackgroundReview,
+                            canDispatchSync = resumed,
+                            onSync = sync@{
+                                if (!isForeground || isScreenLocked()) return@sync false
                                 try {
                                     val sent = openExternal(
                                         Intent("com.ichi2.anki.DO_SYNC").setPackage(AnkiDroidAccess.PACKAGE)
@@ -283,7 +380,7 @@ class MainActivity : ComponentActivity() {
                                         syncHandoff = lifecycleScope.launch {
                                             delay(2_500)
                                             syncHandoff = null
-                                            if (stopped) glasses.close()
+                                            if (stopped && !g2Session.retained) glasses.close()
                                         }
                                     }
                                     sent
@@ -293,7 +390,9 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             configuration = configuration,
-                            glassesBattery = glassesBattery,
+                            glassesBattery = g2Session.battery,
+                            glassesConnected = glassesState.ready,
+                            bluetoothGranted = bluetoothGranted,
                             ringBattery = ringBattery,
                             onConfigurationClosed = { if (configuration.language != initialLanguage) recreate() },
                             modifier = contentModifier
@@ -307,9 +406,10 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun GlassesControls(
         state: G2Connection.State, onFind: () -> Unit,
-        onSelect: (G2Connection.Device) -> Unit, onDisconnect: () -> Unit
+        onSelect: (G2Connection.Device) -> Unit, onDisconnect: () -> Unit,
+        onReconnect: (() -> Unit)? = null
     ) {
-        Text(stringResource(state.status))
+        Text(stringResource(g2Status(if (bluetoothPermissionDenied) R.string.g2_permission else state.status)))
         for (device in state.devices) {
             Button(onClick = { onSelect(device) }) { Text(device.name) }
         }
@@ -318,19 +418,86 @@ class MainActivity : ComponentActivity() {
                 Text(stringResource(if (state.active) R.string.g2_disconnect else R.string.g2_cancel))
             }
         } else {
-            Button(onClick = onFind) { Text(stringResource(R.string.g2_find)) }
+            if (onReconnect != null && glasses.hasRememberedDevice()) {
+                Button(onClick = onReconnect) { Text(stringResource(R.string.g2_reconnect_last)) }
+                TextButton(onClick = onFind) { Text(stringResource(R.string.g2_find)) }
+            } else {
+                Button(onClick = onFind) { Text(stringResource(R.string.g2_find)) }
+            }
         }
+    }
+
+    @Composable
+    private fun GlassesDiagnostics() {
+        val format = android.text.format.DateFormat.getMediumDateFormat(this)
+        val clock = android.text.format.DateFormat.getTimeFormat(this)
+        fun timestamp(time: Long) = java.util.Date(time).let { "${format.format(it)} ${clock.format(it)}" }
+        g2Session.diagnostics.lastDisconnect?.let {
+            Text(stringResource(R.string.g2_last_disconnect, timestamp(it.time), it.reason),
+                style = MaterialTheme.typography.bodySmall)
+        }
+        g2Session.diagnostics.lastLeftFailure?.let {
+            Text(stringResource(R.string.g2_last_left_failure, timestamp(it.time), it.reason),
+                style = MaterialTheme.typography.bodySmall)
+        }
+        g2Session.diagnostics.lastDisplayEvent?.let {
+            Text(stringResource(R.string.g2_last_display_event, timestamp(it.time), it.reason),
+                style = MaterialTheme.typography.bodySmall)
+        }
+        g2Session.diagnostics.lastReconnect?.let {
+            Text(stringResource(if (it.successful) R.string.g2_last_reconnect_success else R.string.g2_last_reconnect_failed,
+                timestamp(it.time), it.attempts), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+
+    private fun setPocketMode(enabled: Boolean) {
+        if (pocketMode == enabled) return
+        pocketMode = enabled
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (enabled) {
+            previousSystemBarsBehavior = controller.systemBarsBehavior
+            hidePocketModeBars()
+        } else {
+            previousSystemBarsBehavior?.let { controller.systemBarsBehavior = it }
+            previousSystemBarsBehavior = null
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private fun hidePocketModeBars() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && pocketMode) hidePocketModeBars()
     }
 
     override fun onResume() {
         super.onResume()
+        if (exiting) return
+        bluetoothGranted = hasBluetoothPermissions()
+        stopLockedRecovery()
+        resumed = true
+        g2Session.uiVisible = true
+        g2Session.onReviewInput = ::dispatchReviewInput
+        val returningFromBackground = stopped
         stopped = false
-        tryStartupReconnect()
-        if (ringBatteryJob == null) {
+        tryAutomaticReconnect(returningFromBackground)
+        if (ringBatteryJob?.isActive != true) {
             ringBatteryJob = lifecycleScope.launch {
-                while (true) {
-                    if (hasBluetoothPermissions()) ringBatteryReader.read()
-                    delay(60_000)
+                try {
+                    while (!stopped || g2Session.retained) {
+                        if (!stopped || keepBackgroundReview) {
+                            if (hasBluetoothPermissions()) ringBatteryReader.read()
+                            else ringBattery = null
+                        }
+                        delay(60_000)
+                    }
+                } finally {
+                    ringBatteryReader.close()
                 }
             }
         }
@@ -484,6 +651,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        resumed = false
         handledControllerKeys.clear()
         reviewMedia.stop()
         stopSpeech()
@@ -540,24 +708,74 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onStop() {
-        stopped = true
+    private fun exitApp() {
+        if (exiting) return
+        exiting = true
+        g2Session.onReviewInput = null
+        cancelStartupReconnect()
+        stopLockedRecovery()
+        syncHandoff?.cancel()
+        syncHandoff = null
         ringBatteryJob?.cancel()
         ringBatteryJob = null
         ringBatteryReader.close()
-        ringBattery = null
-        cancelStartupReconnect()
-        if (syncHandoff == null) glasses.close()
+        reviewMedia.stop()
+        lifecycleScope.launch {
+            try {
+                val displayed = withTimeoutOrNull(5_000L) {
+                    suspendCancellableCoroutine<Boolean> { continuation ->
+                        glasses.showExit(getString(R.string.review_exiting)) {
+                            if (continuation.isActive) continuation.resume(it)
+                        }
+                    }
+                }
+                if (displayed == true) delay(1_250L)
+                if (displayed == null) android.util.Log.w("AnkiGlasses", "Timed out waiting for G2 exit display")
+            } finally {
+                glasses.close()
+                glasses.showReview(null)
+                stopService(Intent(this@MainActivity, G2ConnectionService::class.java))
+                if (!isDestroyed) finishAndRemoveTask()
+            }
+        }
+    }
+
+    override fun onStop() {
+        stopped = true
+        if (exiting) {
+            g2Session.uiVisible = false
+            super.onStop()
+            return
+        }
+        foregroundRecoveryWatcher?.cancel()
+        g2Session.uiVisible = false
+        if (!keepBackgroundReview) {
+            ringBatteryJob?.cancel()
+            ringBatteryJob = null
+        }
+        val keepConnection = keepBackgroundReview
+        if (keepConnection && isScreenLocked()) watchForLockedDisconnect()
+        if (!keepConnection) {
+            g2Session.onReviewInput = null
+            cancelStartupReconnect()
+            if (syncHandoff == null) glasses.close()
+        }
         super.onStop()
     }
 
     override fun onDestroy() {
+        stopLockedRecovery()
+        g2Session.onReviewInput = null
         syncHandoff?.cancel()
-        glasses.close()
+        if (isFinishing || !g2Session.retained) glasses.close()
         speech.shutdown()
         super.onDestroy()
     }
 }
+
+private fun g2Status(status: Int) =
+    if (status == R.string.g2_permission && Build.VERSION.SDK_INT < Build.VERSION_CODES.S)
+        R.string.g2_permission_legacy else status
 
 @Composable
 private fun KeyboardScreen(
@@ -587,7 +805,7 @@ private fun KeyboardScreen(
         if (speechStatus != null) {
             Text(text = stringResource(speechStatus), textAlign = TextAlign.Center)
         }
-        Text(text = stringResource(glassesState.status), textAlign = TextAlign.Center)
+        Text(text = stringResource(g2Status(glassesState.status)), textAlign = TextAlign.Center)
         for (device in glassesState.devices) {
             Button(onClick = { onSelectGlasses(device) }) { Text(device.name) }
         }

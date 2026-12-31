@@ -18,31 +18,27 @@ internal enum class LensControl(val label: String, val icon: String, val title: 
     FLIP("Flip", "↔", R.string.review_ring_flip),
     AGAIN("Again", "1", R.string.review_again), HARD("Hard", "2", R.string.review_hard),
     GOOD("Good", "3", R.string.review_good), EASY("Easy", "4", R.string.review_easy),
-    ZOOM("Zoom", "+", R.string.review_zoom);
+    ZOOM("Zoom", "+", R.string.review_zoom),
+    EXIT("Exit", "×", R.string.review_exit);
 
     override val bindingId get() = "lens:$name"
     override val bindingLabel get() = if (this == SELECT) R.string.controller_open_deck else title
 }
 
-internal enum class LensColumn(val title: Int) {
-    FIRST(R.string.control_first_column), SECOND(R.string.control_second_column);
-
-    val limit get() = 6
-}
-
-private fun reviewColumns(primary: List<LensControl>) = listOf(
-    primary + listOf(LensControl.REPLAY, LensControl.UNDO),
-    listOf(LensControl.UP, LensControl.DOWN, LensControl.DECKS, LensControl.SYNC, LensControl.ZOOM)
-)
-
 internal enum class LensControls(val title: Int, val columns: List<List<LensControl>>) {
     DECK(R.string.review_decks, listOf(
         listOf(LensControl.SELECT, LensControl.UP, LensControl.DOWN, LensControl.SYNC),
-        listOf(LensControl.VOLUME_UP, LensControl.VOLUME_DOWN, LensControl.BRIGHTNESS_UP, LensControl.BRIGHTNESS_UP)
+        listOf(LensControl.VOLUME_UP, LensControl.VOLUME_DOWN, LensControl.BRIGHTNESS_UP, LensControl.BRIGHTNESS_DOWN,
+            LensControl.EXIT)
     )),
-    REVIEW_FRONT(R.string.review_question_side, reviewColumns(listOf(LensControl.FLIP))),
-    REVIEW(R.string.review_answer_side, reviewColumns(
-        listOf(LensControl.AGAIN, LensControl.HARD, LensControl.GOOD, LensControl.EASY)
+    REVIEW_FRONT(R.string.review_question_side, listOf(
+        listOf(LensControl.FLIP, LensControl.REPLAY, LensControl.UNDO),
+        listOf(LensControl.UP, LensControl.DOWN, LensControl.DECKS, LensControl.SYNC, LensControl.ZOOM, LensControl.EXIT)
+    )),
+    REVIEW(R.string.review_answer_side, listOf(
+        listOf(LensControl.AGAIN, LensControl.HARD, LensControl.GOOD, LensControl.EASY, LensControl.REPLAY, LensControl.UNDO),
+        listOf(LensControl.UP, LensControl.DOWN, LensControl.VOLUME_UP, LensControl.VOLUME_DOWN,
+            LensControl.ZOOM, LensControl.DECKS)
     ));
 
     fun allows(control: LensControl) = when (control) {
@@ -67,10 +63,7 @@ internal data class LensControlLayout(val columns: List<List<LensControl>>) {
     fun move(current: LensControl?, delta: Int): LensControl? =
         moveSlot(visual.indexOf(current), delta)?.let(visual::get)
 
-    fun isValidFor(page: LensControls) = columns.size == LensColumn.entries.size &&
-        columns.zip(LensColumn.entries).all { (buttons, column) ->
-            buttons.size <= column.limit && buttons.all(page::allows)
-        }
+    fun isValidFor(page: LensControls) = visual.all(page::allows)
 
     companion object {
         fun load(resources: Resources): Map<LensControls, LensControlLayout> = buildMap {
@@ -82,7 +75,7 @@ internal data class LensControlLayout(val columns: List<List<LensControl>>) {
                         checkNotNull(xml.getAttributeValue(null, column)).trim().split(Regex("\\s+")).filter(String::isNotEmpty)
                             .map(LensControl::valueOf)
                     }
-                    val layout = LensControlLayout(columns)
+                    val layout = LensControlLayout(listOf(columns.flatten()))
                     check(layout.isValidFor(id))
                     check(put(id, layout) == null)
                 }

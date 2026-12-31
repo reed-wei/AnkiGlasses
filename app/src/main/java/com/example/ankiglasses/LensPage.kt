@@ -23,11 +23,31 @@ internal data class LensPage(
     val focusedPreviewIndex: Int = -1,
     val focusedControl: LensControl? = null,
     val buttonTiles: Map<LensImageSlot, LensTile> = emptyMap(),
-    val pictureBottom: LensImage? = null
+    val pictureBottom: LensImage? = null,
+    val textControls: Boolean = false
 ) {
-    val hasDeckTable get() = cells.size == 6
+    private val baseCellCount get() = cells.size - if (textControls) 1 else 0
+    val hasDeckTable get() = baseCellCount == 6
+    fun isTextControl(index: Int) = textControls && index == cells.lastIndex
     val center get() = (cells.getOrNull(if (hasDeckTable) 2 else 1) ?: cells.first()).text
     val controlCells get() = previewCells.dropLast(if (previewCells.isEmpty()) 0 else cells.size)
+
+    fun withTextControls(layout: LensControlLayout, labels: Map<LensControl, String>): LensPage {
+        val panel = cells.first().width
+        val firstVisible = (focusedPreviewIndex - TEXT_CONTROL_ROWS + 1).coerceAtLeast(0)
+        val marker = "▶ "
+        val indent = "      "
+        val labelWidth = panel - 12 - maxOf(LensTextLayout.noWrapWidth(marker), LensTextLayout.noWrapWidth(indent))
+        val text = layout.visual.drop(firstVisible).take(TEXT_CONTROL_ROWS).mapIndexed { index, control ->
+            val label = (labels[control] ?: control.label).replace(bidiControls, "")
+            val prefix = if (firstVisible + index == focusedPreviewIndex) marker else indent
+            prefix + LensTextLayout.fitDeckName(label, labelWidth)
+        }.joinToString("\n")
+        val column = LensCell(0, STATUS_HEIGHT, panel, HEIGHT - STATUS_HEIGHT,
+            text.ifEmpty { " " }, padding = 3, borderRadius = PANEL_RADIUS)
+        return copy(cells = cells + column, previewCells = previewCells.drop(controlCells.size) + column,
+            focusedPreviewIndex = -1, buttonTiles = emptyMap(), textControls = true)
+    }
 
     fun withStatus(status: String): LensPage {
         val cell = cells.first()
@@ -58,7 +78,7 @@ internal data class LensPage(
     }
 
     fun hasSameLayoutAs(other: LensPage): Boolean =
-        cells.size == other.cells.size &&
+        textControls == other.textControls && cells.size == other.cells.size &&
             cells.zip(other.cells).all { (cell, next) -> cell.copy(text = next.text) == next } &&
             LensImageSlot.entries.all { imageGeometry(it) == other.imageGeometry(it) }
 
@@ -68,13 +88,13 @@ internal data class LensPage(
         else -> null
     }
     fun imageToSend(slot: LensImageSlot, lastSent: LensImage?): LensImage? =
-        image(slot) ?: if (slot.isCard && cells.size == 2 &&
+        image(slot) ?: if (slot.isCard && baseCellCount == 2 &&
             lastSent != null && lastSent !== LensImage.blankCard) LensImage.blankCard else null
 
     fun imageGeometry(slot: LensImageSlot): LensFocusBounds? {
         buttonTiles[slot]?.let { return it.bounds }
-        if (!slot.isCard || cells.size != 2) return null
-        val card = cells.last()
+        if (!slot.isCard || baseCellCount != 2) return null
+        val card = cells[1]
         return LensFocusBounds(card.x + (card.width - IMAGE_WIDTH) / 2,
             if (slot == LensImageSlot.CARD) 0 else IMAGE_HEIGHT, IMAGE_WIDTH, IMAGE_HEIGHT)
     }
@@ -83,7 +103,7 @@ internal data class LensPage(
 
     fun buttonTileBounds(): Map<LensImageSlot, LensFocusBounds> {
         val status = cells.first()
-        if (cells.size < 2) return emptyMap()
+        if (textControls || cells.size < 2) return emptyMap()
         val width = status.width / 8 * 8
         val x = (status.width - width) / 2
         return mapOf(
@@ -106,6 +126,8 @@ internal data class LensPage(
         const val TILE_HEIGHT = (HEIGHT - STATUS_HEIGHT) / 2
         const val PANEL_RADIUS = 7
         const val CARD_LINES = (HEIGHT - 8) / 27
+        const val TEXT_CONTROL_ROW_HEIGHT = 27
+        const val TEXT_CONTROL_ROWS = (HEIGHT - STATUS_HEIGHT - 8) / TEXT_CONTROL_ROW_HEIGHT
         private val bidiControls = Regex("[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]")
 
         fun ready(text: String): LensPage {
@@ -119,13 +141,14 @@ internal data class LensPage(
 
         fun create(layout: LensControlLayout, size: LensButtonSize, text: String, status: String,
                    picture: LensImage? = null, focusedIndex: Int? = null,
-                   labels: Map<LensControl, String> = emptyMap(), pictureBottom: LensImage? = null): LensPage {
+                   labels: Map<LensControl, String> = emptyMap(), pictureBottom: LensImage? = null,
+                   includeControlPreview: Boolean = true): LensPage {
             val panel = size.panelWidth
             // BMP rows must be aligned to 8 px; center the raster within the 180 px panel.
             val rasterWidth = panel / 8 * 8
             val start = (panel - rasterWidth) / 2
             val columnWidth = rasterWidth / 2
-            val controlCells = layout.columns.flatMapIndexed { column, buttons ->
+            val controlCells = if (!includeControlPreview) emptyList() else layout.columns.flatMapIndexed { column, buttons ->
                 buttons.mapIndexed { row, button ->
                     val top = STATUS_HEIGHT + row * (HEIGHT - STATUS_HEIGHT) / buttons.size
                     val bottom = STATUS_HEIGHT + (row + 1) * (HEIGHT - STATUS_HEIGHT) / buttons.size

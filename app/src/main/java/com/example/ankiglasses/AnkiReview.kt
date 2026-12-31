@@ -19,7 +19,8 @@ internal data class ReviewSide(
     val audio: List<String>,
     val containsScript: Boolean = false,
     val frontDisclosure: CardFrontDisclosure? = null,
-    val hasAudioControl: Boolean = false
+    val hasAudioControl: Boolean = false,
+    val originalHtml: String = html
 ) {
     val preview: String get() = HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_COMPACT).toString().trim()
 
@@ -33,9 +34,9 @@ internal data class ReviewSide(
 
         fun fromAnki(raw: String): ReviewSide {
             if (raw.contains("<button", ignoreCase = true)) {
-                CardFrontDisclosure.extract(raw)?.let { return it.collapsed.copy(frontDisclosure = it) }
+                CardFrontDisclosure.extract(raw)?.let { return it.collapsed.copy(frontDisclosure = it, originalHtml = raw) }
             }
-            return parseMarkup(raw)
+            return parseMarkup(raw).copy(originalHtml = raw)
         }
 
         internal fun parseMarkup(raw: String): ReviewSide {
@@ -107,7 +108,8 @@ internal data class ReviewCard(
     val autoplay: Boolean = true,
     val replayQuestion: Boolean = true,
     val nextReviewTimes: List<String> = emptyList(),
-    val deckId: Long? = null
+    val deckId: Long? = null,
+    val css: String = ""
 )
 
 internal enum class ReviewRating(val ease: Int, val label: Int) {
@@ -215,7 +217,28 @@ internal class AnkiReview(private val resolver: ContentResolver, private val roo
                     nextReviewTimes = times,
                     deckId = cursor.getLong(3)
                 )
+            }.copy(css = readCardCss(next.noteId))
+    }
+
+    private fun readCardCss(noteId: Long): String {
+        fun read(collection: String, id: Long, column: String): String? {
+            val uri = root.buildUpon().appendPath(collection).appendPath(id.toString()).build()
+            return resolver.query(uri, arrayOf(column), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
             }
+        }
+        return try {
+            val modelId = read("notes", noteId, "mid")?.toLongOrNull()
+            val css = modelId?.let { read("models", it, "css") }
+            if (css == null) android.util.Log.w("AnkiReview", "No note type stylesheet returned")
+            css.orEmpty()
+        } catch (error: IllegalArgumentException) {
+            android.util.Log.w("AnkiReview", "Could not query note type stylesheet", error)
+            ""
+        } catch (error: SecurityException) {
+            android.util.Log.w("AnkiReview", "Could not access note type stylesheet", error)
+            ""
+        }
     }
 
     private fun deckAudioOptions(deckId: Long): JSONObject? {

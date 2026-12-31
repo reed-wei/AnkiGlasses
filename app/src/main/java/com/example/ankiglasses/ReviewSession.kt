@@ -20,6 +20,8 @@ internal class ReviewSession(private val source: ReviewSource, private var deckI
         private set
     var needsReload by mutableStateOf(false)
         private set
+    var queueExhausted by mutableStateOf(false)
+        private set
     val side get() = card?.let { if (flipped) it.back else it.front }
     private var lastRated: ReviewCard? = null
     private var deckSelected = false
@@ -38,7 +40,12 @@ internal class ReviewSession(private val source: ReviewSource, private var deckI
             source.selectDeck(deckId)
             deckSelected = true
         }
+
         loadNext()
+    }
+
+    suspend fun loadIfNeeded() {
+        if (!deckSelected) load()
     }
 
     suspend fun refreshAfterSync(onDeckChanged: (AnkiDroidAccess.Deck) -> Unit) = runOperation {
@@ -56,7 +63,7 @@ internal class ReviewSession(private val source: ReviewSource, private var deckI
             source.selectDeck(deckId)
         }
         deckSelected = true
-        show(next ?: source.next(deckId))
+        showScheduled(next ?: source.next(deckId))
     }
 
     fun flip() {
@@ -93,7 +100,12 @@ internal class ReviewSession(private val source: ReviewSource, private var deckI
     }
 
     private suspend fun loadNext() {
-        show(source.next(deckId))
+        showScheduled(source.next(deckId))
+    }
+
+    private fun showScheduled(next: ReviewCard?) {
+        show(next)
+        queueExhausted = next == null
     }
 
     private fun show(next: ReviewCard?) {
@@ -106,6 +118,7 @@ internal class ReviewSession(private val source: ReviewSource, private var deckI
     private suspend fun runOperation(operation: suspend () -> Unit) {
         if (busy) return
         busy = true
+        queueExhausted = false
         message = null
         try {
             operation()

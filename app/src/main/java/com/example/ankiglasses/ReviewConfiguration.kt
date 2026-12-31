@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -18,6 +19,8 @@ import androidx.compose.material3.InputChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,6 +33,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,50 +73,59 @@ internal class ReviewConfiguration(context: Context, preferenceName: String = "l
     }
     var language by mutableStateOf(prefs.getString("language", "en") ?: "en")
         private set
-    var size by mutableStateOf(LensButtonSize.entries.firstOrNull { it.name == prefs.getString("size", null) }
-        ?: LensButtonSize.MEDIUM)
-        private set
     var clockwise by mutableStateOf(prefs.getBoolean("clockwise", false))
         private set
     var rememberFocus by mutableStateOf(prefs.getBoolean("remember_focus", true))
         private set
     var brightness by mutableStateOf(prefs.getInt("brightness", 50))
         private set
+    var developerMode by mutableStateOf(prefs.getBoolean("developer_mode", false))
+        private set
+    var autoOpenDecks by mutableStateOf(prefs.getBoolean("auto_open_decks", false))
+        private set
+
+    fun autoOpenDecks(enabled: Boolean) {
+        autoOpenDecks = enabled
+        prefs.edit().putBoolean("auto_open_decks", enabled).apply()
+    }
+    fun developerMode(enabled: Boolean) {
+        developerMode = enabled
+        prefs.edit().putBoolean("developer_mode", enabled).apply()
+    }
+
     private var overrides by mutableStateOf(LensControls.entries.mapNotNull pageLayout@ { page ->
         val saved = prefs.getString("layout_${page.name}", null) ?: return@pageLayout null
         val groups = saved.split(';')
-        if (groups.size != 2 && groups.size != 4) return@pageLayout null
-        var migrated = groups.size == 4
+        if (groups.size !in listOf(1, 2, 4)) return@pageLayout null
+        var resetFocus = groups.size == 4
         val decoded = groups.map { group ->
             group.split(',').filter(String::isNotEmpty).mapNotNull { name ->
                 if (name == "BACKWARD" || name == "FORWARD") {
-                    migrated = true
+                    resetFocus = true
                     return@mapNotNull null
                 }
                 LensControl.entries.firstOrNull { it.name == name } ?: return@pageLayout null
             }
         }
-        val columns = if (decoded.size == 4) listOf(decoded[3] + decoded[0], decoded[2] + decoded[1]) else decoded
-        val layout = LensControlLayout(columns.map { buttons ->
-            if (buttons.size > LensColumn.FIRST.limit) migrated = true
-            buttons.take(LensColumn.FIRST.limit)
-        })
+        val buttons = if (decoded.size == 4) decoded[3] + decoded[0] + decoded[2] + decoded[1] else decoded.flatten()
+        val layout = LensControlLayout(listOf(buttons))
         if (!layout.isValidFor(page)) return@pageLayout null
-        if (migrated) {
-            prefs.edit().putString("layout_${page.name}", encodeLayout(layout))
-                .remove("slot_${page.name}").remove("focus_${page.name}").apply()
+        if (groups.size != 1 || resetFocus) {
+            val edit = prefs.edit().putString("layout_${page.name}", encodeLayout(layout))
+            if (resetFocus) edit.remove("slot_${page.name}").remove("focus_${page.name}")
+            edit.apply()
         }
         page to layout
     }.toMap())
 
     private fun encodeLayout(layout: LensControlLayout): String =
-        layout.columns.joinToString(";") { column -> column.joinToString(",") { it.name } }
+        layout.visual.joinToString(",") { it.name }
 
     fun brightness(value: Int) { brightness = value.coerceIn(1, 100); prefs.edit().putInt("brightness", brightness).apply() }
     fun layout(page: LensControls, default: LensControlLayout) = overrides[page] ?: default
     fun updateLayout(page: LensControls, layout: LensControlLayout) {
         require(layout.isValidFor(page))
-        overrides = overrides + (page to layout)
+        overrides = overrides + (page to LensControlLayout(listOf(layout.visual)))
         prefs.edit().putString("layout_${page.name}", encodeLayout(layout))
             .remove("slot_${page.name}").remove("focus_${page.name}").apply()
     }
@@ -134,7 +148,6 @@ internal class ReviewConfiguration(context: Context, preferenceName: String = "l
     }
 
     fun language(value: String) { language = value; prefs.edit().putString("language", value).apply() }
-    fun size(value: LensButtonSize) { size = value; prefs.edit().putString("size", value.name).apply() }
     fun clockwise(value: Boolean) { clockwise = value; prefs.edit().putBoolean("clockwise", value).apply() }
     fun rememberFocus(value: Boolean) {
         rememberFocus = value
@@ -155,8 +168,9 @@ internal class ReviewConfiguration(context: Context, preferenceName: String = "l
 }
 
 @Composable
-internal fun ConfigurationDialog(config: ReviewConfiguration, defaults: Map<LensControls, LensControlLayout>,
+internal fun ConfigurationPage(config: ReviewConfiguration, defaults: Map<LensControls, LensControlLayout>,
                                  onBrightness: (Int, () -> Unit) -> Unit,
+                                 modifier: Modifier = Modifier,
                                  setInputCapture: (((ControllerSignal) -> Unit)?) -> Unit = {},
                                  onClose: () -> Unit) {
     var editor by remember { mutableStateOf(false) }
@@ -172,11 +186,13 @@ internal fun ConfigurationDialog(config: ReviewConfiguration, defaults: Map<Lens
     }
     var brightness by remember(config.brightness) { mutableStateOf(config.brightness.toFloat()) }
     var brightnessPending by remember { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = onClose,
-        title = { Text(stringResource(R.string.review_configuration)) },
-        text = {
-            Column(Modifier.verticalScroll(settingsScroll)) {
+    Column(modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.review_configuration), style = MaterialTheme.typography.titleLarge)
+            TextButton(onClick = onClose) { Text(stringResource(R.string.review_done)) }
+        }
+        Column(Modifier.weight(1f).verticalScroll(settingsScroll)) {
                 Text(stringResource(R.string.config_brightness, brightness.toInt()))
                 androidx.compose.material3.Slider(value = brightness, onValueChange = { brightness = it },
                     enabled = !brightnessPending, valueRange = 1f..100f, onValueChangeFinished = {
@@ -189,10 +205,6 @@ internal fun ConfigurationDialog(config: ReviewConfiguration, defaults: Map<Lens
                 Options(R.string.config_language, config.language,
                     listOf("en" to R.string.config_english, "zh" to R.string.config_chinese, "ja" to R.string.config_japanese),
                     config::language)
-                Options(R.string.config_size, config.size, LensButtonSize.entries.zip(
-                    listOf(R.string.config_small, R.string.config_medium, R.string.config_large)), config::size)
-                Text(stringResource(R.string.config_size_g2_hint),
-                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
                 Options(R.string.config_direction, config.clockwise, listOf(
                     false to R.string.config_counterclockwise, true to R.string.config_clockwise), config::clockwise)
                 Options(R.string.config_focus, config.rememberFocus, listOf(
@@ -203,53 +215,49 @@ internal fun ConfigurationDialog(config: ReviewConfiguration, defaults: Map<Lens
                 Button(onClick = { controllerEditor = true }, modifier = Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.controller_bindings))
                 }
-            }
-        },
-        confirmButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.review_done)) } }
-    )
+                SettingsToggle(R.string.config_auto_open_decks, config.autoOpenDecks, config::autoOpenDecks)
+                SettingsToggle(R.string.config_developer_mode, config.developerMode, config::developerMode)
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggle(label: Int, checked: Boolean, onChange: (Boolean) -> Unit) {
+    val title = stringResource(label)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f))
+        Switch(checked, onChange, modifier = Modifier.testTag("setting_$label")
+            .semantics { contentDescription = title })
+    }
 }
 
 @Composable
 private fun ButtonLayoutDialog(config: ReviewConfiguration, defaults: Map<LensControls, LensControlLayout>,
                                onClose: () -> Unit) {
     var page by remember { mutableStateOf<LensControls?>(null) }
-    var side by remember { mutableStateOf<LensColumn?>(null) }
     fun back() {
-        when {
-            side != null -> side = null
-            page != null -> page = null
-            else -> onClose()
-        }
+        if (page != null) page = null else onClose()
     }
     AlertDialog(
         onDismissRequest = ::back,
         title = { Text(stringResource(R.string.config_buttons)) },
         text = {
             val selectedPage = page
-            val selectedSide = side
-            androidx.compose.runtime.key(page, side) {
-                if (selectedPage == null || selectedSide == null) {
+            androidx.compose.runtime.key(page) {
+                if (selectedPage == null) {
                     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (selectedPage == null) {
-                            Text(stringResource(R.string.config_choose_page))
-                            LensControls.entries.forEach { value ->
-                                LayoutChoice(value.title) { page = value }
-                            }
-                            LayoutChoice(R.string.config_restore, config::restoreLayouts)
-                        } else {
-                            Text(stringResource(R.string.config_choose_side))
-                            LensColumn.entries.forEach { value ->
-                                LayoutChoice(value.title) { side = value }
-                            }
+                        Text(stringResource(R.string.config_choose_page))
+                        LensControls.entries.forEach { value ->
+                            LayoutChoice(value.title) { page = value }
                         }
+                        LayoutChoice(R.string.config_restore, config::restoreLayouts)
                     }
                 } else {
                     val layout = config.layout(selectedPage, defaults.getValue(selectedPage))
-                    ButtonPicker(selectedPage, selectedSide, layout.columns[selectedSide.ordinal]) { items ->
-                        config.updateLayout(selectedPage, LensControlLayout(layout.columns.mapIndexed { i, existing ->
-                            if (i == selectedSide.ordinal) items else existing
-                        }))
+                    ButtonPicker(selectedPage, layout.visual) { items ->
+                        config.updateLayout(selectedPage, LensControlLayout(listOf(items)))
                     }
                 }
             }
@@ -268,80 +276,56 @@ private fun LayoutChoice(title: Int, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ButtonPicker(page: LensControls, side: LensColumn, buttons: List<LensControl>,
+private fun ButtonPicker(page: LensControls, buttons: List<LensControl>,
                          update: (List<LensControl>) -> Unit) {
-    var limitReached by remember { mutableStateOf(false) }
     var reordering by remember { mutableStateOf(false) }
     var moveFrom by remember { mutableStateOf<Int?>(null) }
     Column(Modifier.heightIn(max = 520.dp)) {
-        OutlinedCard(Modifier.fillMaxWidth().testTag("selectedButtons")) {
-            Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
-                Text(stringResource(side.title) + " ${buttons.size}/${side.limit}")
+        OutlinedCard(Modifier.fillMaxWidth().weight(1f).testTag("selectedButtons")) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 4.dp)) {
                 Text(stringResource(if (reordering) R.string.config_reorder_hint else R.string.config_selected_hint),
                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
-                buttons.withIndex().chunked(2).forEach { pair ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        pair.forEach { (index, control) ->
-                            InputChip(
-                                selected = moveFrom == index,
-                                modifier = Modifier.weight(1f).testTag("selectedButton$index"),
-                                onClick = {
-                                    if (!reordering) update(buttons.filterIndexed { i, _ -> i != index })
-                                    else {
-                                        val from = moveFrom
-                                        if (from == null) moveFrom = index
-                                        else {
-                                            if (from != index) update(buttons.toMutableList().apply {
-                                                add(index, removeAt(from))
-                                            })
-                                            moveFrom = null
-                                        }
-                                    }
-                                },
-                                label = { Text(stringResource(control.title), maxLines = 1,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) }
-                            )
-                        }
-                        if (pair.size == 1) androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-                    }
-                }
                 TextButton(enabled = buttons.size > 1, onClick = {
                     reordering = !reordering
                     moveFrom = null
                 }, modifier = Modifier.testTag("reorderButtons")) {
                     Text(stringResource(if (reordering) R.string.review_done else R.string.config_reorder))
                 }
+                buttons.forEachIndexed { index, control ->
+                    InputChip(
+                        selected = moveFrom == index,
+                        modifier = Modifier.fillMaxWidth().testTag("selectedButton$index"),
+                        onClick = {
+                            if (!reordering) update(buttons.filterIndexed { i, _ -> i != index })
+                            else {
+                                val from = moveFrom
+                                if (from == null) moveFrom = index
+                                else {
+                                    if (from != index) update(buttons.toMutableList().apply {
+                                        add(index, removeAt(from))
+                                    })
+                                    moveFrom = null
+                                }
+                            }
+                        },
+                        label = { Text(stringResource(control.title), maxLines = 1,
+                            overflow = TextOverflow.Ellipsis) }
+                    )
+                }
             }
         }
         Column(Modifier.weight(1f, fill = false).testTag("availableButtons").verticalScroll(rememberScrollState())) {
-            LensControl.entries.filter(page::allows).chunked(2).forEach { pair ->
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    pair.forEach { control ->
-                        OutlinedButton(modifier = Modifier.weight(1f).testTag("addButton${control.name}"), onClick = {
-                            if (buttons.size == side.limit) limitReached = true
-                            else {
-                                reordering = false
-                                moveFrom = null
-                                update(buttons + control)
-                            }
-                        }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp)) {
-                            Text(stringResource(control.title), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                        }
-                    }
-                    if (pair.size == 1) androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+            LensControl.entries.filter(page::allows).forEach { control ->
+                OutlinedButton(modifier = Modifier.fillMaxWidth().testTag("addButton${control.name}"), onClick = {
+                    reordering = false
+                    moveFrom = null
+                    update(buttons + control)
+                }) {
+                    Text(stringResource(control.title), textAlign = TextAlign.Center)
                 }
             }
         }
     }
-    if (limitReached) AlertDialog(
-        onDismissRequest = { limitReached = false },
-        text = { Text(stringResource(R.string.config_button_limit, side.limit)) },
-        confirmButton = {
-            TextButton(onClick = { limitReached = false }, modifier = Modifier.testTag("dismissButtonLimit")) {
-                Text(stringResource(R.string.review_done))
-            }
-        }
-    )
 }
 
 @Composable

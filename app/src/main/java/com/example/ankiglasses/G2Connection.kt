@@ -20,17 +20,23 @@ import android.util.Log
 import java.util.UUID
 
 @SuppressLint("MissingPermission") // The activity requests scan/connect permissions before use.
-internal class G2Connection(private val context: Context, private val batteryChanged: (Int?) -> Unit = {},
+internal class G2Connection(private val context: Context, batteryChanged: (Int?) -> Unit = {},
+                            private val disconnected: (String) -> Unit = {},
+                            private val displayDiagnostic: (String) -> Unit = {},
+                            private val leftDiagnostic: (String) -> Unit = {},
                             private val changed: (State) -> Unit) {
     data class Device(val address: String, val name: String)
     data class State(
         val status: Int = R.string.g2_idle,
         val scanning: Boolean = false,
         val active: Boolean = false,
-        val devices: List<Device> = emptyList()
+        val devices: List<Device> = emptyList(),
+        val ready: Boolean = false
     )
 
     private val handler = Handler(Looper.getMainLooper())
+    private val leftLink = G2LeftLink(context, handler, WRITE, leftDiagnostic)
+    private val battery = DeviceBatteryReading(batteryChanged)
     private val adapter get() = context.getSystemService(BluetoothManager::class.java)?.adapter
     private val reconnectPrefs = context.getSharedPreferences("g2_connection", Context.MODE_PRIVATE)
     private var connectingAddress: String? = null
@@ -48,6 +54,8 @@ internal class G2Connection(private val context: Context, private val batteryCha
     private val maxWrite get() = setup.maxWrite
     private var sequence = 0x40
     private var token = 100
+    // Settings messages have a separate 32-bit magic and the firmware drops duplicates.
+    private var settingsMagic = kotlin.random.Random.nextInt(256, Int.MAX_VALUE)
     private var replies = G2Protocol.Replies()
     private var inputMonitor: ((G2Protocol.InputEvent) -> Unit)? = null
     private var latest = "-"
@@ -57,7 +65,20 @@ internal class G2Connection(private val context: Context, private val batteryCha
     private var alternate = false
     private var pageName = ""
     private var heartbeatDue = false
+    private val displayHealth = G2DisplayHealth()
+    private var restoringDisplay = false
+    private var linkSyncDue = false
     private var pending: Pending? = null
+    private var exitDisplay: ExitDisplay? = null
+    private class ExitDisplay(val page: LensPage, private var result: ((Boolean) -> Unit)?) {
+        var sent = false
+
+        fun complete(confirmed: Boolean) {
+            val callback = result
+            result = null
+            callback?.invoke(confirmed)
+        }
+    }
     private var imageMode = false
     private var latestPage: LensPage? = null
     private var sentPage: LensPage? = null
@@ -129,7 +150,9 @@ internal class G2Connection(private val context: Context, private val batteryCha
             deadline(10_000) {
                 stopScan()
                 val found = devices.keys.toList()
-                changed(State(if (found.isEmpty()) R.string.g2_not_found else R.string.g2_select, devices = found))
+                val notFound = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S)
+                    R.string.g2_not_found_legacy else R.string.g2_not_found
+                changed(State(if (found.isEmpty()) notFound else R.string.g2_select, devices = found))
             }
         } catch (error: SecurityException) {
             permissionLost(error)
@@ -149,6 +172,14 @@ internal class G2Connection(private val context: Context, private val batteryCha
         } else {
             bluetooth.bondedDevices.singleOrNull { RIGHT_TEMPLE.containsMatchIn(it.name.orEmpty()) }
         }
+
+    }
+
+    fun hasRememberedDevice() = reconnectPrefs.contains("last_ready_address")
+
+    fun showReconnectUnavailable() {
+        val status = if (adapter?.isEnabled == true) R.string.g2_connection_failed else R.string.g2_enable_bluetooth
+        changed(State(status))
     }
 
     fun reconnect(target: BluetoothDevice, onInput: (G2Protocol.InputEvent) -> Unit, result: (Boolean) -> Unit) {
@@ -169,6 +200,7 @@ internal class G2Connection(private val context: Context, private val batteryCha
                 fail("connectGatt returned no connection")
                 return
             }
+            battery.select(target.address)
             changed(State(R.string.g2_connecting, active = true))
             deadline(15_000) { fail("GATT connection timed out") }
         } catch (error: SecurityException) {
@@ -182,11 +214,26 @@ internal class G2Connection(private val context: Context, private val batteryCha
     }
 
     fun showReview(page: LensPage?) {
+        if (exitDisplay != null) return
         latestPage = page
         if (imageMode) pump()
     }
 
+    fun showExit(text: String, result: (Boolean) -> Unit) {
+        if (!imageMode || !pageReady || gatt == null || writer == null || exitDisplay != null) {
+            result(false)
+            return
+        }
+        exitDisplay = ExitDisplay(LensPage.ready(text), result)
+        handler.removeCallbacks(heartbeat)
+        handler.removeCallbacks(syncPair)
+        handler.removeCallbacks(syncRight)
+        pump()
+    }
+
     fun close() {
+        val exit = exitDisplay
+        exitDisplay = null
         connectingAddress = null
         connectionResult = null
         val queuedBrightness = brightnessChange
@@ -197,6 +244,9 @@ internal class G2Connection(private val context: Context, private val batteryCha
         stopScan()
         devices.clear()
         handler.removeCallbacks(heartbeat)
+        handler.removeCallbacks(syncPair)
+        handler.removeCallbacks(syncRight)
+        leftLink.close()
         pending = null
         imageMode = false
         warmedUp = false
@@ -209,11 +259,14 @@ internal class G2Connection(private val context: Context, private val batteryCha
         batteryReadPending = false
         protocolBatteryPending = false
         nextBatteryReadAt = 0L
-        batteryChanged(null)
+        battery.hide()
         setup = G2Setup()
         pageReady = false
         lastSent = null
         heartbeatDue = false
+        displayHealth.confirmed()
+        restoringDisplay = false
+        linkSyncDue = false
         alternate = false
         sequence = 0x40
         token = 100
@@ -229,6 +282,7 @@ internal class G2Connection(private val context: Context, private val batteryCha
         changed(State())
         queuedBrightness?.result?.invoke(null)
         activeBrightness?.invoke(null)
+        exit?.complete(false)
     }
 
     private fun stopScan() {
@@ -320,11 +374,12 @@ internal class G2Connection(private val context: Context, private val batteryCha
             val current = pending ?: return@handle
             if (characteristic.uuid != WRITE || current.written) return@handle
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                fail("GATT write failed ($status)")
+                writeFailed(current, "GATT write failed ($status)")
             } else if (current.frames.hasNext()) {
                 writeFrame(current)
             } else {
                 current.written = true
+                if (current.request.bestEffortWrite) Log.d(TAG, "Right G2 synchronization write completed")
                 if (current.reply != null) finish(current, current.reply)
             }
         }
@@ -352,7 +407,7 @@ internal class G2Connection(private val context: Context, private val batteryCha
             batteryReadPending = false
             val level = value?.firstOrNull()?.toInt()?.and(0xff)?.takeIf { it in 0..100 }
             if (status == BluetoothGatt.GATT_SUCCESS && level != null) {
-                batteryChanged(level)
+                battery.update(level)
                 pump()
             } else {
                 readProtocolBattery()
@@ -406,29 +461,43 @@ internal class G2Connection(private val context: Context, private val batteryCha
     }
 
     private fun receive(connection: BluetoothGatt, value: ByteArray) = handle(connection) {
-        val reply = replies.accept(value) ?: return@handle
+        val current = pending
+        val brightnessToken = current?.request?.takeIf { it.brightnessRead }?.token
+        val reply = replies.accept(value, brightnessToken) ?: return@handle
         if (reply.battery != null) {
-            batteryChanged(reply.battery)
+            battery.update(reply.battery)
             Log.d(TAG, "G2 battery level received: ${reply.battery}%")
             if (!protocolBatteryPending) return@handle
         }
-        val current = pending ?: return@handle
+        if (current == null) return@handle
         if (reply.service != current.request.service ||
             (reply.token != current.request.token && !(protocolBatteryPending && reply.battery != null))) {
             return@handle
         }
+        if (current.request.brightnessRead && reply.brightness == null) return@handle
         if (current.written) finish(current, reply) else current.reply = reply
     }
 
     private fun pump() {
         if (pending != null || batteryReadPending || gatt == null || writer == null) return
+        exitDisplay?.let { exit ->
+            if (!exit.sent) {
+                exit.sent = true
+                send(G2Protocol.reviewPage(nextToken(), "${pageName}x", exit.page)) { reply ->
+                    val confirmed = reply != null && (reply.rebuildError == null || reply.rebuildError == 6)
+                    Log.i(TAG, "Exit display confirmed=$confirmed")
+                    exit.complete(confirmed)
+                }
+            }
+            return
+        }
         val request = startup.removeFirstOrNull()
         if (request != null) {
             send(request) {
                 if (startup.isNotEmpty()) pump()
                 else if (imageMode) {
                     pageReady = true
-                    handler.postDelayed(heartbeat, 5_000)
+                    scheduleHeartbeat()
                     pump()
                 }
                 else rebuild(latest)
@@ -442,18 +511,32 @@ internal class G2Connection(private val context: Context, private val batteryCha
                 onResult(value)
                 pump()
             }
-            fun set(value: Int) = send(G2Protocol.brightness(nextToken(), value)) { reply ->
-                done(value.takeIf { reply != null })
+            fun read(result: (Int?) -> Unit) = send(G2Protocol.readBrightness(nextSettingsMagic())) {
+                Log.d(TAG, "Brightness readback: ${it?.brightness}")
+                result(it?.brightness)
+            }
+            fun set(value: Int) = send(G2Protocol.brightness(nextSettingsMagic(), value)) {
+                read(::done)
             }
             if (level != null) set(level)
-            else send(G2Protocol.readBrightness(nextToken())) { reply ->
-                val current = reply?.brightness
+            else read { current ->
                 if (current != null && delta != null) set((current + delta).coerceIn(1, 100))
                 else done(current)
             }
         } else if (pageReady && heartbeatDue) {
             heartbeatDue = false
-            send(G2Protocol.heartbeat(nextToken())) { pump() }
+            send(G2Protocol.heartbeat(nextToken())) {
+                if (sentPage != null) displayHealth.heartbeat(it != null)
+                pump()
+            }
+        } else if (pageReady && linkSyncDue) {
+            linkSyncDue = false
+            send(G2Protocol.linkSync(nextToken())) {
+                if (it != null) Log.d(TAG, "Right G2 synchronization reply received")
+                pump()
+            }
+        } else if (pageReady && imageMode && sentPage != null && transfer == null && displayHealth.needsProbe) {
+            probeReviewPage(checkNotNull(sentPage))
         } else if (pageReady && imageMode && sentPage != null && tryReadBattery()) {
             return
         } else if (pageReady && imageMode) {
@@ -463,6 +546,38 @@ internal class G2Connection(private val context: Context, private val batteryCha
             send(G2Protocol.update(nextToken(), textName(), key)) { reply ->
                 if (reply == null || reply.updateRejected) rebuild(latest) else delivered(key)
             }
+        }
+    }
+
+    private fun probeReviewPage(page: LensPage) {
+        val status = page.cells.first()
+        // Send existing text without changing the layout or the visible content.
+        send(G2Protocol.update(nextToken(), "${reviewPageName}0", status.text, 1)) { reply ->
+            if (reply == null || reply.updateRejected) {
+                recoverReviewDisplay("Display heartbeat missed and page check failed")
+            } else {
+                displayHealth.confirmed()
+                pump()
+            }
+        }
+    }
+
+    private fun recoverReviewDisplay(reason: String) {
+        if (restoringDisplay || sentPage == null || latestPage == null) {
+            fail(reason)
+            return
+        }
+        restoringDisplay = true
+        displayDiagnostic("Restoring display: $reason")
+        Log.w(TAG, "Restoring display on existing BLE connection: $reason")
+        changed(State(R.string.g2_restoring_display, active = true))
+        val suffix = (System.nanoTime() and 0xffffff).toString(16)
+        pageName = "ak$suffix"
+        transfer = null
+        send(G2Protocol.createPage(nextToken(), "al$suffix", context.getString(R.string.review_lens_ready))) {
+            val page = latestPage
+            if (page == null) fail("No review page to restore")
+            else openReviewPage(page)
         }
     }
 
@@ -501,16 +616,22 @@ internal class G2Connection(private val context: Context, private val batteryCha
         val name = textName()
         send(G2Protocol.reviewPage(nextToken(), name, page)) { reply ->
             if (reply == null || reply.rebuildError?.let { it != 6 } == true) {
-                fail("G2 did not confirm the review layout (status ${reply?.rebuildError})", R.string.g2_connection_failed)
+                recoverReviewDisplay("G2 did not confirm the review layout (status ${reply?.rebuildError})")
             } else {
                 reviewPageName = name
                 sentPage = page
                 sentImages.clear()
                 warmedUp = false
-                recordConnectionReady()
-                if (LensImageSlot.entries.none { page.image(it) != null }) {
-                    changed(State(R.string.g2_frame_sent, active = true))
+                displayHealth.confirmed()
+                if (restoringDisplay) {
+                    restoringDisplay = false
+                    displayDiagnostic("Display restored on existing BLE connection")
+                    Log.i(TAG, "Display restored on existing BLE connection")
                 }
+                recordConnectionReady()
+                val status = if (LensImageSlot.entries.none { page.image(it) != null })
+                    R.string.g2_frame_sent else R.string.g2_sending_frame
+                changed(State(status, active = true, ready = true))
                 pump()
             }
         }
@@ -521,7 +642,7 @@ internal class G2Connection(private val context: Context, private val batteryCha
         if (latest.cells == sentPage?.cells && LensImageSlot.entries.none {
                 val desired = latest.imageToSend(it, sentImages[it])
                 desired != null && !desired.hasSamePixelsAs(sentImages[it])
-            }) changed(State(R.string.g2_frame_sent, active = true))
+            }) changed(State(R.string.g2_frame_sent, active = true, ready = true))
     }
 
     private fun updateReview() {
@@ -545,6 +666,7 @@ internal class G2Connection(private val context: Context, private val batteryCha
                     transfer = null
                     openReviewPage(latestPage ?: page)
                 } else {
+                    displayHealth.confirmed()
                     sentPage = sent.copy(cells = sent.cells.toMutableList().apply { set(index, cell) })
                     reportReviewFrameSent()
                     pump()
@@ -561,7 +683,7 @@ internal class G2Connection(private val context: Context, private val batteryCha
             imageSession = (imageSession + 1) and 255
             ImageTransfer(slot, image, imageSession, reviewPageName).also {
                 transfer = it
-                changed(State(R.string.g2_sending_frame, active = true))
+                changed(State(R.string.g2_sending_frame, active = true, ready = true))
             }
         }
         val bytes = current.image.compressed
@@ -612,9 +734,9 @@ internal class G2Connection(private val context: Context, private val batteryCha
         lastSent = key
         if (!pageReady) {
             pageReady = true
-            changed(State(R.string.g2_connected, active = true))
+            changed(State(R.string.g2_connected, active = true, ready = true))
             recordConnectionReady()
-            handler.postDelayed(heartbeat, 5_000)
+            scheduleHeartbeat()
         }
         pump()
     }
@@ -623,22 +745,57 @@ internal class G2Connection(private val context: Context, private val batteryCha
         val address = connectingAddress ?: return
         connectingAddress = null
         reconnectPrefs.edit().putString("last_ready_address", address).apply()
+        if (imageMode) startPairSync()
         val result = connectionResult
         connectionResult = null
         result?.invoke(true)
     }
 
-    private val heartbeat = object : Runnable {
-        override fun run() {
-            heartbeatDue = true
-            handler.postDelayed(this, 5_000)
-            pump()
+    private fun scheduleHeartbeat() {
+        handler.removeCallbacks(heartbeat)
+        handler.postDelayed(heartbeat, 5_000L)
+    }
+
+    private val heartbeat = Runnable {
+        heartbeatDue = true
+        scheduleHeartbeat()
+        pump()
+    }
+
+    private fun startPairSync() {
+        try {
+            val right = gatt?.device
+            val left = adapter?.bondedDevices?.singleOrNull {
+                it.address != right?.address && G2TemplePair.matchesLeft(right?.name, it.name)
+            }
+            if (left != null) leftLink.open(left)
+            else Log.d(TAG, "No uniquely paired left G2; synchronizing the right side only")
+        } catch (error: SecurityException) {
+            Log.w(TAG, "Could not look up paired left G2", error)
         }
+        handler.postDelayed(syncPair, 15_000L)
+    }
+
+    private fun schedulePairSync() {
+        leftLink.sendSync(::nextToken)
+        handler.postDelayed(syncRight, 2_000L)
+        handler.postDelayed(syncPair, 15_000L)
+    }
+
+    private val syncPair = Runnable { schedulePairSync() }
+    private val syncRight = Runnable {
+        linkSyncDue = true
+        pump()
     }
 
     private fun nextToken(): Int {
         token = if (token >= 255) 101 else token + 1
         return token
+    }
+
+    private fun nextSettingsMagic(): Int {
+        settingsMagic = if (settingsMagic == Int.MAX_VALUE) 256 else settingsMagic + 1
+        return settingsMagic
     }
 
     private fun textName() = pageName + if (alternate) "a" else "b"
@@ -671,16 +828,26 @@ internal class G2Connection(private val context: Context, private val batteryCha
                 characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 characteristic.setValue(bytes) && connection.writeCharacteristic(characteristic)
             }
-            if (!accepted) fail("Android rejected G2 write")
+            if (!accepted) writeFailed(current, "Android rejected G2 write")
         } catch (error: SecurityException) {
             permissionLost(error)
+        }
+    }
+
+    private fun writeFailed(current: Pending, reason: String) {
+        if (current.request.bestEffortWrite) {
+            Log.w(TAG, "Right G2 synchronization: $reason")
+            finish(current, null)
+        } else {
+            fail(reason)
         }
     }
 
     private fun finish(current: Pending, reply: G2Protocol.Reply?) {
         clearDeadline()
         pending = null
-        current.done(reply)
+        if (exitDisplay?.sent == false) pump()
+        else current.done(reply)
     }
 
     private fun deadline(ms: Long, block: () -> Unit) {
@@ -695,6 +862,8 @@ internal class G2Connection(private val context: Context, private val batteryCha
 
     private fun fail(reason: String, status: Int = R.string.g2_connection_failed) {
         Log.w(TAG, reason)
+        if (restoringDisplay) displayDiagnostic("Display recovery ended: $reason")
+        if (gatt != null && connectingAddress == null) disconnected(reason)
         val result = connectionResult
         close()
         changed(State(status))
@@ -703,6 +872,7 @@ internal class G2Connection(private val context: Context, private val batteryCha
 
     private fun permissionLost(error: SecurityException) {
         Log.w(TAG, "Bluetooth permission missing", error)
+        if (gatt != null && connectingAddress == null) disconnected("Bluetooth permission missing")
         val result = connectionResult
         close()
         changed(State(R.string.g2_permission))

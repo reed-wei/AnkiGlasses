@@ -26,6 +26,13 @@ class StartupReconnectTest {
     }
 
     @Test
+    fun reportsBothAttemptNumbersOnFailure() = runBlocking {
+        val attempts = mutableListOf<Int>()
+        assertFalse(reconnectTwice { attempts.add(it); false })
+        assertEquals(listOf(1, 2), attempts)
+    }
+
+    @Test
     fun cancellationDoesNotStartAnotherAttempt() = runBlocking {
         var attempts = 0
         val result = runCatching {

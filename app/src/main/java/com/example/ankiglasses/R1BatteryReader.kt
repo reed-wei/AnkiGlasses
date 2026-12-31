@@ -17,8 +17,9 @@ import android.util.Log
 import java.util.UUID
 
 @SuppressLint("MissingPermission") // The caller checks the app's Bluetooth permissions.
-internal class R1BatteryReader(private val context: Context, private val changed: (Int?) -> Unit) {
+internal class R1BatteryReader(private val context: Context, changed: (Int?) -> Unit) {
     private val handler = Handler(Looper.getMainLooper())
+    private val battery = DeviceBatteryReading(changed)
     private var gatt: BluetoothGatt? = null
     private var writer: BluetoothGattCharacteristic? = null
     private var standard: BluetoothGattCharacteristic? = null
@@ -31,13 +32,14 @@ internal class R1BatteryReader(private val context: Context, private val changed
         if (stage != Stage.IDLE) return
         try {
             val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return
-            if (!adapter.isEnabled) { changed(null); return }
+            if (!adapter.isEnabled) { battery.hide(); return }
             val target = adapter.bondedDevices.singleOrNull { RING_NAME.containsMatchIn(it.name.orEmpty()) }
             if (target == null) {
                 Log.d(TAG, "No unique bonded Even R1")
-                changed(null)
+                battery.hide()
                 return
             }
+            battery.select(target.address)
             stage = Stage.CONNECTING
             gatt = target.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
             if (gatt == null) finish(null, "Could not open GATT") else handler.postDelayed(timeout, 15_000)
@@ -64,7 +66,7 @@ internal class R1BatteryReader(private val context: Context, private val changed
         if (reason != null) Log.d(TAG, reason)
         else Log.d(TAG, "Battery level received: $level%")
         close()
-        changed(level)
+        battery.update(level)
     }
 
     private fun handle(connection: BluetoothGatt, action: () -> Unit) {

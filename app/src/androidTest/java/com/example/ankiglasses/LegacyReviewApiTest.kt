@@ -25,6 +25,7 @@ class LegacyReviewApiTest {
 
         session.load()
         assertEquals(CardKey(10, 0), session.card?.key)
+        assertEquals(".card { color: red; }", session.card?.css)
         assertEquals(listOf("select", "fetch"), provider.operations)
         session.undo()
         assertEquals(listOf("select", "fetch"), provider.operations)
@@ -118,9 +119,14 @@ class LegacyReviewApiTest {
                 "notes" -> {
                     val noteId = uri.pathSegments[1].toLong()
                     val cardReps = if (noteId == 10L) reps else 0
-                    if (projection.toList() == listOf("reps")) addRow(arrayOf(cardReps))
+                    if (projection.toList() == listOf("mid")) addRow(arrayOf(42L))
+                    else if (projection.toList() == listOf("reps")) addRow(arrayOf(cardReps))
                     else addRow(arrayOf("Question $noteId", "Answer $noteId", cardReps,
                         if (noteId == 30L) 3L else deck, 0L, "", ""))
+                }
+                "models" -> {
+                    check(uri.lastPathSegment == "42" && projection.toList() == listOf("css"))
+                    addRow(arrayOf(".card { color: red; }"))
                 }
                 else -> error("Unexpected query: $uri")
             }

@@ -7,6 +7,73 @@ import org.junit.Test
 
 class G2ProtocolTest {
     @Test
+    fun textControlsScrollOneBorderedColumnWithoutChangingItsLayout() {
+        val layout = LensControlLayout(LensControls.REVIEW.columns)
+        val labels = layout.visual.associateWith { "Long label\nwith more text" }
+        for (size in LensButtonSize.entries) {
+            fun page(focus: Int, names: Map<LensControl, String> = emptyMap()) =
+                LensPage.create(layout, size, "Card", "", focusedIndex = focus).withTextControls(layout, names)
+            val first = page(0)
+            val last = page(layout.visual.lastIndex)
+            assertTrue(first.hasSameLayoutAs(last))
+            assertEquals("Card", first.center.trim())
+            assertTrue(first.buttonTileBounds().isEmpty())
+            assertEquals(LensPage.create(layout, size, "Card", "").imageGeometry(LensImageSlot.CARD),
+                first.imageGeometry(LensImageSlot.CARD))
+            val column = first.cells.last()
+            assertEquals(LensFocusBounds(0, LensPage.STATUS_HEIGHT, size.panelWidth, LensPage.HEIGHT - LensPage.STATUS_HEIGHT),
+                LensFocusBounds(column.x, column.y, column.width, column.height))
+            assertEquals(LensCell.BORDER_WIDTH, column.borderWidth)
+            assertEquals(LensPage.PANEL_RADIUS, column.borderRadius)
+            fun labelsIn(page: LensPage) = page.cells.last().text.lines().map { it.removePrefix("▶ ").trim() }
+            assertEquals(layout.visual.take(8).map { it.label }, labelsIn(first))
+            assertEquals(layout.visual.takeLast(8).map { it.label }, labelsIn(last))
+            val backwards = page(layout.visual.lastIndex - 1)
+            assertTrue(last.hasSameLayoutAs(backwards))
+            assertEquals(layout.visual.dropLast(1).takeLast(8).map { it.label }, labelsIn(backwards))
+            assertTrue(backwards.cells.last().text.lines().last().startsWith("▶ "))
+            assertTrue(column.text.startsWith("▶ "))
+            assertTrue(last.cells.last().text.lines().last().startsWith("▶ "))
+            assertEquals(labelsIn(page(0, labels)), labelsIn(page(1, labels)))
+            assertTrue(page(0, labels).cells.last().text.lines().all { LensTextLayout.noWrapWidth(it) <= column.width - 12 })
+        }
+    }
+
+    @Test
+    fun textModeDeckTableStaysWithinEightTextContainersWithOneCapture() {
+        val layout = LensControlLayout(LensControls.DECK.columns)
+        val page = LensPage.create(layout, LensButtonSize.MEDIUM, "", "")
+            .withDeckTable(listOf("Deck", "New", "Learn", "Due"), listOf(listOf("Example", "1", "2", "3")))
+            .withTextControls(layout, emptyMap()).withStatus("Ready")
+        assertTrue(page.hasDeckTable)
+        assertTrue(page.center.contains("Example"))
+        assertEquals(7, page.cells.size)
+        assertEquals(page.cells, page.previewCells.mapIndexed { i, cell -> if (i == 0) page.cells[0] else cell })
+        val payload = G2Protocol.reviewPage(101, "ak", page).payload.hex()
+        assertEquals(1, Regex("5801").findAll(payload).count())
+        // Blank receiver at x=180, y=0, width=32, height=64; only it captures events.
+        assertTrue(payload.contains("08b4011820204048085207616b696e70757458016201206801"))
+        assertTrue(payload.startsWith("080710653a"))
+        // The rebuild wrapper declares seven page cells plus the separate input capture.
+        val wrapper = payload.substring(10)
+        val lengthBytes = if (wrapper.substring(0, 2).toInt(16) >= 128) 4 else 2
+        assertTrue(wrapper.substring(lengthBytes).startsWith("0808"))
+    }
+    @Test
+    fun linkSyncMatchesTheCapturedSingleFrameAtDefaultMtu() {
+        val request = G2Protocol.linkSync(101)
+        assertEquals("aa212a0801018000080e10656a002743", G2Protocol.frames(request, 42, 20).single().hex())
+        assertTrue(request.optionalReply)
+    }
+
+    @Test
+    fun leftTempleMustMatchTheRightTemplesPair() {
+        assertTrue(G2TemplePair.matchesLeft("Even G2_123_R_A", "Even G2_123_L_B"))
+        assertTrue(!G2TemplePair.matchesLeft("Even G2_123_R_A", "Even G2_456_L_B"))
+        assertTrue(!G2TemplePair.matchesLeft("Even G2_123_R_A", "Even G2_123_R_B"))
+    }
+
+    @Test
     fun glassesBatteryAcceptsUnsolicitedDeviceInfoWithoutConfusingItWithBrightness() {
         assertEquals("08021065", G2Protocol.readBattery(101).payload.hex())
         val info = byteArrayOf(8, 2, 0x22, 7, 16, 35, 0x60, 95, 0x90.toByte(), 1, 1)
@@ -42,7 +109,7 @@ class G2ProtocolTest {
             assertTrue(columns.first().text.lines()[2].endsWith("..."))
             assertTrue(columns.all { it.text.lines().size == rows.size + 1 })
             assertTrue(columns.all { cell -> cell.text.lines().all { LensTextLayout.width(it) <= cell.width - 10 } })
-            assertEquals(8, page.controlCells.size)
+            assertEquals(9, page.controlCells.size)
             assertEquals(2, page.buttonTileBounds().size)
             assertNull(page.imageGeometry(LensImageSlot.CARD))
             val payload = G2Protocol.reviewPage(101, "ak", page).payload.hex()
@@ -84,6 +151,18 @@ class G2ProtocolTest {
     }
 
     @Test
+    fun exitRebuildContainsOnlyOneBorderlessTextContainer() {
+        val page = LensPage.ready("Exiting")
+        assertTrue(page.controlCells.isEmpty())
+        assertTrue(LensImageSlot.entries.none { page.imageGeometry(it) != null })
+        assertEquals(0, page.cells.single().borderWidth)
+        assertEquals("Exiting", page.cells.single().text.trim())
+        // Rebuild wrapper starts with count=1, immediately followed by the text container.
+        assertTrue(G2Protocol.reviewPage(101, "akx", page).payload.hex()
+            .matches(Regex("080710653a[0-9a-f]{2}08011a[0-9a-f]+")))
+    }
+
+    @Test
     fun syncNoticeChangesOnlyTheStatusTextWithoutRebuilding() {
         val layout = LensControlLayout(LensControls.REVIEW.columns)
         fun page(status: String) = LensPage.create(layout, LensButtonSize.MEDIUM, "Card", status)
@@ -100,7 +179,8 @@ class G2ProtocolTest {
     fun deckDefaultsAndShortColumnsFillTheEntireControlArea() {
         assertEquals(listOf(
             listOf(LensControl.SELECT, LensControl.UP, LensControl.DOWN, LensControl.SYNC),
-            listOf(LensControl.VOLUME_UP, LensControl.VOLUME_DOWN, LensControl.BRIGHTNESS_UP, LensControl.BRIGHTNESS_UP)
+            listOf(LensControl.VOLUME_UP, LensControl.VOLUME_DOWN, LensControl.BRIGHTNESS_UP,
+                LensControl.BRIGHTNESS_DOWN, LensControl.EXIT)
         ), LensControls.DECK.columns)
         for (count in 1..6) {
             val layout = LensControlLayout(listOf(List(count) { LensControl.SYNC }, emptyList()))
@@ -120,15 +200,15 @@ class G2ProtocolTest {
         val layout = LensControlLayout(LensControls.REVIEW.columns)
         assertEquals(listOf(LensControl.AGAIN, LensControl.HARD, LensControl.GOOD, LensControl.EASY,
             LensControl.REPLAY, LensControl.UNDO), layout.columns[0])
-        assertEquals(listOf(LensControl.UP, LensControl.DOWN, LensControl.DECKS, LensControl.SYNC,
-            LensControl.ZOOM), layout.columns[1])
+        assertEquals(listOf(LensControl.UP, LensControl.DOWN, LensControl.VOLUME_UP, LensControl.VOLUME_DOWN,
+            LensControl.ZOOM, LensControl.DECKS), layout.columns[1])
         assertEquals(6, layout.moveSlot(5, 1))
-        assertEquals(0, layout.moveSlot(10, 1))
-        assertEquals(10, layout.moveSlot(0, -1))
+        assertEquals(0, layout.moveSlot(11, 1))
+        assertEquals(11, layout.moveSlot(0, -1))
         val full = LensControlLayout(List(2) { List(6) { LensControl.SYNC } })
         assertTrue(full.isValidFor(LensControls.REVIEW))
         assertEquals((0..11).toList(), generateSequence(full.firstIndex) { full.moveSlot(it, 1) }.take(12).toList())
-        assertTrue(!LensControlLayout(listOf(List(7) { LensControl.SYNC }, emptyList())).isValidFor(LensControls.REVIEW))
+        assertTrue(LensControlLayout(listOf(List(25) { LensControl.SYNC })).isValidFor(LensControls.REVIEW))
     }
 
     @Test
@@ -208,10 +288,16 @@ class G2ProtocolTest {
     fun brightnessTargetsTheG2SettingsService() {
         val request = G2Protocol.brightness(101, 60)
         assertEquals(0x09, request.service)
-        assertEquals("080110651a040a02103c", request.payload.hex())
+        assertEquals("080110651a060a040802103c", request.payload.hex())
+        assertTrue(!request.brightnessRead)
         assertEquals("0802106522020801", G2Protocol.readBrightness(101).payload.hex())
-        val snapshot = byteArrayOf(8, 2, 16, 101, 34, 4, 8, 1, 16, 54)
-        val reply = G2Protocol.frames(G2Protocol.Request(0x09, 101, snapshot), 1, 244).single()
-        assertEquals(54, G2Protocol.Replies().accept(reply)?.brightness)
+        assertTrue(G2Protocol.readBrightness(101).brightnessRead)
+        val snapshot = byteArrayOf(8, 2, 16, 101, 34, 6, 8, 1, 16, 54, 96, 100)
+        val reply = G2Protocol.frames(G2Protocol.Request(0x09, 101, snapshot, flag = 1), 1, 244)
+            .single().apply { this[1] = 0x14 }
+        val settings = G2Protocol.Replies().accept(reply, brightnessToken = 101)
+        assertEquals(54, settings?.brightness)
+        assertNull(settings?.battery)
+        assertNull(G2Protocol.Replies().accept(reply, brightnessToken = 102)?.brightness)
     }
 }
