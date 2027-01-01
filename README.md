@@ -4,8 +4,8 @@ An Android flashcard review companion for AnkiDroid and Even G2 glasses. Review 
 
 ## Download
 
-- [AnkiGlasses APK (v1.0, debug build)](https://github.com/reed-wei/AnkiGlasses/releases/download/v1.0/AnkiGlasses.apk)
-- **APK SHA-256:** `61efee2910f3b6c00b192871b8a056726bb99a800ab32b9ea08d0992ec30310c`
+- [AnkiGlasses APK (v1.0.1, debug build)](https://github.com/reed-wei/AnkiGlasses/releases/download/v1.0.1/AnkiGlasses.apk)
+- **APK SHA-256:** `68025845ece8cd4f3e7a820dcbb03c43cab588894cb88e1a1043ba2d90332cd2`
 
 The [weekly APK workflow](https://github.com/reed-wei/AnkiGlasses/actions/workflows/weekly-apk.yml) runs on Mondays and can also be started manually. It publishes a new patch version only when application sources or build inputs change, then updates the download link and SHA-256 above. Documentation-only changes do not trigger a new APK.
 
