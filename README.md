@@ -15,13 +15,9 @@ The fork uses a different signing key and cannot replace official AnkiDroid in p
 
 ## App walkthrough
 
-**Even G2 demo**
-
-https://github.com/user-attachments/assets/1ce8581e-0cb6-494a-b430-2522c919c190
-
-**Phone app demo**
-
-https://github.com/user-attachments/assets/84596616-a0cb-4f7f-a2fb-0b6be5ad5052
+| Demo 1 — Phone app | Demo 2 — Even G2 |
+| :---: | :---: |
+| https://github.com/user-attachments/assets/84596616-a0cb-4f7f-a2fb-0b6be5ad5052 | https://github.com/user-attachments/assets/1ce8581e-0cb6-494a-b430-2522c919c190 |
 
 | Landing / Setup | Decks | Answer |
 | :---: | :---: | :---: |
