@@ -7,6 +7,10 @@ An Android flashcard review companion for AnkiDroid and Even G2 glasses. Review 
 - [AnkiGlasses APK (v1.0, debug build)](https://github.com/reed-wei/AnkiGlasses/releases/download/v1.0/AnkiGlasses.apk)
 - **APK SHA-256:** `61efee2910f3b6c00b192871b8a056726bb99a800ab32b9ea08d0992ec30310c`
 
+The [weekly APK workflow](https://github.com/reed-wei/AnkiGlasses/actions/workflows/weekly-apk.yml) runs on Mondays and can also be started manually. It publishes a new patch version only when application sources or build inputs change, then updates the download link and SHA-256 above. Documentation-only changes do not trigger a new APK.
+
+For maintainers: set the `ANKIGLASSES_KEYSTORE_BASE64` repository Actions secret to the Base64-encoded original v1.0 Android debug keystore. The workflow verifies the original signing certificate so existing installations can update in place. Do not commit the keystore.
+
 ## AnkiDroid requirement
 
 To use **Undo** and **card media playback** (including audio and local images), install the [AnkiDroid fork linked here](https://github.com/reed-wei/Anki-Android#about-this-fork). Official AnkiDroid does not provide the external Undo and read-only media endpoints that AnkiGlasses uses. After installing the fork, grant AnkiGlasses access to the card database and collection media.

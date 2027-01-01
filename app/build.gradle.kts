@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.ankiglasses"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = providers.gradleProperty("apkVersionCode").map(String::toInt).getOrElse(1)
+        versionName = providers.gradleProperty("apkVersionName").getOrElse("1.0")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
